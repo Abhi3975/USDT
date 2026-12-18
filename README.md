@@ -8,10 +8,14 @@ proof of payment.
 
 Stack: Python 3.12, FastAPI, SQLAlchemy 2 (async) + asyncpg, Alembic, PostgreSQL 16, Redis 7.
 
-> **Status: Phases 1–5 of 7 complete**: foundation, auth, wallet ownership, chain adapters,
+> **Status: Phases 1–6 of 7 complete**: foundation, auth, wallet ownership, chain adapters,
 > real on-chain balances, the token registry workflow, the transaction verification engine,
-> chain listeners with reorg rollback and reconciliation, and transaction history, health and
-> monitoring. The mobile integration guide comes next.
+> chain listeners with reorg rollback and reconciliation, history, health and monitoring, and
+> the mobile integration guide with a tested reference client. Testnet acceptance tests and
+> the runbook come next.
+>
+> **Mobile developers:** start with [docs/mobile-integration.md](docs/mobile-integration.md)
+> and [clients/typescript](clients/typescript). OpenAPI: [docs/openapi.json](docs/openapi.json).
 > See [docs/architecture.md](docs/architecture.md).
 > Not for real funds until the whole build and an independent security review are complete.
 

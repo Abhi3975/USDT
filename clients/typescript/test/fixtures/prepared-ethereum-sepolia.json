@@ -1,0 +1,51 @@
+{
+  "prepared": {
+    "intent_id": "805b236e-4d7c-4b12-806c-01e93396ce2a",
+    "expires_at": "2026-12-18T21:31:58.354962Z",
+    "network": "ethereum-sepolia",
+    "chain_id": 11155111,
+    "token": {
+      "symbol": "USDT",
+      "contract": "0xaA8E23Fb1079EA71e0a56F48a2aA51851D8433D0",
+      "decimals": 6,
+      "classification": "test_token",
+      "issuer": "Sepolia testnet faucet (no value)"
+    },
+    "from_address": "0xa227693e5A852A3126d4eF12daf263e9081eD0b4",
+    "to_address": "0x1801937Bf2f73EC23488103eFE0AF9d823886d2B",
+    "amount": "12.345678",
+    "amount_raw": "12345678",
+    "token_balance": "50.00",
+    "token_balance_block": 1000,
+    "fee": {
+      "symbol": "ETH",
+      "fee_raw": "2000000",
+      "fee": "0.000000000002",
+      "native_balance": "1.00",
+      "sufficient": true,
+      "details": {
+        "gas_limit": 60000,
+        "gas_price_wei": 33,
+        "fee_limit_sun": 30000000
+      }
+    },
+    "unsigned_transaction": {
+      "type": "evm_contract_call",
+      "chain_id": 11155111,
+      "from": "0xa227693e5A852A3126d4eF12daf263e9081eD0b4",
+      "to": "0xaA8E23Fb1079EA71e0a56F48a2aA51851D8433D0",
+      "value": "0x0",
+      "data": "0xa9059cbb0000000000000000000000001801937bf2f73ec23488103efe0af9d823886d2b0000000000000000000000000000000000000000000000000000000000bc614e",
+      "gas_limit": "0xea60"
+    },
+    "warnings": [],
+    "note": "Sign and broadcast this in the user's wallet. The backend never signs."
+  },
+  "intended": {
+    "network": "ethereum-sepolia",
+    "from": "0xa227693e5A852A3126d4eF12daf263e9081eD0b4",
+    "to": "0x1801937Bf2f73EC23488103eFE0AF9d823886d2B",
+    "amount": "12.345678",
+    "tokenContract": "0xaA8E23Fb1079EA71e0a56F48a2aA51851D8433D0"
+  }
+}

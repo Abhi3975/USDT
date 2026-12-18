@@ -1,0 +1,51 @@
+{
+  "prepared": {
+    "intent_id": "b500b4cb-380e-483a-9cf2-0116e083e46f",
+    "expires_at": "2026-12-18T21:31:58.492546Z",
+    "network": "tron-nile",
+    "chain_id": null,
+    "token": {
+      "symbol": "USDT",
+      "contract": "TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf",
+      "decimals": 6,
+      "classification": "test_token",
+      "issuer": "TRON Nile testnet (no value)"
+    },
+    "from_address": "TBQWa8avxATQgVVt6GZmj1EuHWjV4zrdkF",
+    "to_address": "TCChU6ScbXWfjnTLWj2NnQpWtSwKb1BcP7",
+    "amount": "1.50",
+    "amount_raw": "1500000",
+    "token_balance": "5.00",
+    "token_balance_block": 1000,
+    "fee": {
+      "symbol": "TRX",
+      "fee_raw": "2000000",
+      "fee": "0.000000000002",
+      "native_balance": "1.00",
+      "sufficient": true,
+      "details": {
+        "gas_limit": 60000,
+        "gas_price_wei": 33,
+        "fee_limit_sun": 30000000
+      }
+    },
+    "unsigned_transaction": {
+      "type": "tron_trigger_smart_contract",
+      "owner_address": "TBQWa8avxATQgVVt6GZmj1EuHWjV4zrdkF",
+      "contract_address": "TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf",
+      "function_selector": "transfer(address,uint256)",
+      "parameter": "000000000000000000000000187d6be0edc4fbb6b867959a5be1e0465f99815f000000000000000000000000000000000000000000000000000000000016e360",
+      "call_value": 0,
+      "fee_limit": 30000000
+    },
+    "warnings": [],
+    "note": "Sign and broadcast this in the user's wallet. The backend never signs."
+  },
+  "intended": {
+    "network": "tron-nile",
+    "from": "TBQWa8avxATQgVVt6GZmj1EuHWjV4zrdkF",
+    "to": "TCChU6ScbXWfjnTLWj2NnQpWtSwKb1BcP7",
+    "amount": "1.5",
+    "tokenContract": "TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf"
+  }
+}

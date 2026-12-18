@@ -222,5 +222,5 @@ explorers before an admin records the verification and enables it.
 | 3 | Verification engine: receipts, Transfer logs, finality, status model, prepare/submit/verify | **done** |
 | 4 | Listeners, reconciliation, reorg rollback, idempotent processing | **done** |
 | 5 | Transaction history, blockchain health, admin status | **done** |
-| 6 | Mobile integration guide and samples (WDK, Trust Wallet Core, WalletConnect, TronLink) | next |
-| 7 | Acceptance tests on testnets, runbook | |
+| 6 | Mobile integration guide and samples (WDK, Trust Wallet Core, WalletConnect, TronLink) | **done** |
+| 7 | Acceptance tests on testnets, runbook | next |
