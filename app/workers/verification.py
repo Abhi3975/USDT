@@ -19,7 +19,7 @@ from app.core.errors import AppError
 from app.db.session import dispose_engine, get_sessionmaker
 from app.models import Transaction
 from app.models.enums import TxStatus
-from app.services import verification_service
+from app.services import heartbeat_service, verification_service
 from app.services.verification_service import _transition, now_utc
 
 log = logging.getLogger("verification_worker")
@@ -85,6 +85,7 @@ async def run_once(batch: int = 50) -> dict[str, int]:
                 log.warning("verify %s deferred: %s", tx_id, exc.message)
             except Exception:
                 log.exception("verify %s crashed", tx_id)
+    await heartbeat_service.beat("verification", stats)
     return stats
 
 

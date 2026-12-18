@@ -16,7 +16,7 @@ database is an indexed view of it.
      v
  Chain adapters (Phase 2): Ethereum · TRON · BNB Smart Chain (if approved)
      ^
- Workers: listener (per network) · verification_worker · reconciliation_worker
+ Workers: listener (per network) · verification_worker · reconciliation_worker · monitor
 ```
 
 ## Wallet ownership proof
@@ -163,6 +163,42 @@ scanned. Reconciliation waits while the listener is behind the final block.
 hash; `POST /transactions/prepare` takes an `Idempotency-Key` header (same key + same body
 returns the original intent; a different body is rejected).
 
+## History, health and monitoring (Phase 5)
+
+**History** (`app/services/history_service.py`): the visibility rule is unchanged (submitted by
+you, or events touching an address you proved). Filters: network, several statuses, direction,
+token contract, wallet, activity time (block time, else record time). Paging is keyset on
+(created_at, id) through an opaque `next_cursor`, so new transactions arriving between pages
+neither duplicate nor skip rows. Direction uses the chain-derived sender and recipient, falling
+back to the prepared intent. Each item carries `is_final`, `finality_mode` and
+`confirmations_required`. CSV export streams the same query (5000 rows max) and prefixes cells
+starting with `= + - @` so a spreadsheet never evaluates them.
+
+**Heartbeats**: every worker upserts `worker_heartbeats` after each pass (`listener:<network>`,
+`verification`, `reconciliation`, `monitor`) with its last result.
+
+**Health**: per network, RPC status (unchanged) plus `indexer`: cursor, lag in blocks and an
+estimated lag in seconds (from the chain's typical block time), and `ok / lagging / stalled /
+not_running`. The public view omits provider hosts and listener errors.
+
+**Monitoring** (`app/services/monitoring_service.py`, run every minute by `app/workers/monitor.py`):
+
+| Group | Alerts |
+|---|---|
+| Providers | `network_down` (critical), `network_degraded`, `provider_disabled` (wrong chain id, critical), `provider_lagging` |
+| Indexers | `indexer_not_running`, `indexer_stalled` (critical), `indexer_lagging`, `indexer_errors` |
+| Workers | `worker_not_running`, `worker_stalled` (critical) |
+| Data | `verification_backlog`, `reconciliation_findings`, `finality_violation` (critical), `reorg_detected` (info) |
+| Suspicious activity | `login_failures_account` (10 / 15 min, by email hash), `login_failures_ip` (20 / 15 min), `refresh_token_reuse`, `ownership_failures` (10 / 15 min), `dropped_submissions` (20 never-mined hashes / hour) |
+
+One open `system_alerts` row per (code, subject); a condition that clears is resolved and kept
+as history. Opening and resolving are posted to `ALERT_WEBHOOK_URL` if set (Slack-compatible
+`text` field; the URL itself is never logged or sent). `/metrics` exposes the same state for
+Prometheus when `METRICS_TOKEN` is set.
+
+**Request logging**: one access line per request with method, path, status, duration and
+request id. No query strings, headers or bodies are logged.
+
 ## Seeded registry
 
 | Network | Enabled | Finality policy |
@@ -185,6 +221,6 @@ explorers before an admin records the verification and enables it.
 | 2 | Token registry admin flow, chain adapters (primary + backup RPC), on-chain balances | **done** |
 | 3 | Verification engine: receipts, Transfer logs, finality, status model, prepare/submit/verify | **done** |
 | 4 | Listeners, reconciliation, reorg rollback, idempotent processing | **done** |
-| 5 | Transaction history, blockchain health, admin status | next |
-| 6 | Mobile integration guide and samples (WDK, Trust Wallet Core, WalletConnect, TronLink) | |
+| 5 | Transaction history, blockchain health, admin status | **done** |
+| 6 | Mobile integration guide and samples (WDK, Trust Wallet Core, WalletConnect, TronLink) | next |
 | 7 | Acceptance tests on testnets, runbook | |

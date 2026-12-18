@@ -69,6 +69,15 @@ class ProviderStatus(BaseModel):
     error: str | None
 
 
+class IndexerHealth(BaseModel):
+    status: str  # ok / lagging / stalled / not_running
+    cursor_block: int | None
+    lag_blocks: int | None
+    lag_seconds: float | None  # estimated from the network's typical block time
+    last_seen_at: datetime | None  # listener heartbeat
+    last_error: str | None = None  # admin view only
+
+
 class NetworkHealth(BaseModel):
     network: str
     status: str  # ok / degraded / down / disabled
@@ -79,3 +88,4 @@ class NetworkHealth(BaseModel):
     providers_total: int
     checked_at: datetime
     providers: list[ProviderStatus] | None = None  # admin view only
+    indexer: IndexerHealth | None = None

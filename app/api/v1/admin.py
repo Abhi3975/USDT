@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query, status
 from sqlalchemy import func, select
@@ -18,6 +18,7 @@ from app.models import (
     IndexerBlock,
     IndexerCursor,
     ReconciliationFinding,
+    SystemAlert,
     TokenRegistry,
 )
 from app.models.enums import ChainFamily
@@ -25,7 +26,16 @@ from app.schemas.audit import AuditLogOut
 from app.schemas.chain import NetworkHealth, NetworkOut, TokenCreate, TokenOut, TokenVerify
 from app.schemas.common import Page
 from app.schemas.indexer import FindingOut, IndexerOut, ReplayOut, ReplayRequest, ResolveFinding
-from app.services import audit, health_service, indexer_service, network_service, registry_service
+from app.schemas.monitoring import AlertOut, SystemStatus
+from app.services import (
+    audit,
+    health_service,
+    indexer_service,
+    monitoring_service,
+    network_service,
+    registry_service,
+    status_service,
+)
 from app.services.balance_service import chain_error
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -254,3 +264,43 @@ async def resolve_finding(
     )
     await db.commit()
     return _finding_out(f, key, token)
+
+
+# -- system status, alerts (Phase 5) --------------------------------------------------------------
+
+
+@router.get("/status", response_model=SystemStatus)
+async def system_status(_: Admin, db: DB):
+    """Everything at a glance: networks (providers + listener), workers, backlog, open alerts."""
+    return await status_service.system_status(db)
+
+
+@router.get("/alerts", response_model=Page[AlertOut])
+async def alerts(
+    _: Admin,
+    db: DB,
+    paging: Paging,
+    active: bool = True,
+    severity: Literal["critical", "warning", "info"] | None = None,
+):
+    q = select(SystemAlert)
+    q = q.where(
+        SystemAlert.resolved_at.is_(None) if active else SystemAlert.resolved_at.is_not(None)
+    )
+    if severity:
+        q = q.where(SystemAlert.severity == severity)
+    total = await db.scalar(select(func.count()).select_from(q.subquery())) or 0
+    rows = await db.scalars(
+        q.order_by(SystemAlert.last_seen_at.desc()).limit(paging.limit).offset(paging.offset)
+    )
+    items = [status_service.alert_out(a) for a in rows]
+    return Page(items=items, total=total, limit=paging.limit, offset=paging.offset)
+
+
+@router.post("/alerts/evaluate", response_model=list[AlertOut])
+async def evaluate_alerts(admin: Admin, db: DB, ctx: Ctx):
+    """Run the monitoring rules now (the monitor worker does this every minute)."""
+    await monitoring_service.run_once(db)
+    audit.record(db, "monitoring.evaluated", ctx, actor_user_id=admin.id)
+    await db.commit()
+    return (await status_service.system_status(db)).alerts

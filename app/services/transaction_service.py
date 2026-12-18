@@ -431,17 +431,24 @@ async def to_out(
     tx: Transaction,
     detail: bool = False,
     deferred: bool = False,
+    mine_cache: dict | None = None,
 ) -> TransactionOut:
     network = tx.network
-    mine = await user_addresses(db, user_id, network.id)
+    if mine_cache is not None and network.id in mine_cache:
+        mine = mine_cache[network.id]
+    else:
+        mine = await user_addresses(db, user_id, network.id)
+        if mine_cache is not None:
+            mine_cache[network.id] = mine
+    # Same rule as the history direction filter: chain-derived parties, else the prepared intent.
+    sender = tx.from_address or tx.expected_from_address
+    recipient = tx.to_address or tx.expected_to_address
     direction = None
-    if tx.from_address or tx.to_address:
-        out_, in_ = tx.from_address in mine, tx.to_address in mine
+    if sender or recipient:
+        out_, in_ = sender in mine, recipient in mine
         direction = (
             "self" if out_ and in_ else "outgoing" if out_ else "incoming" if in_ else "other"
         )
-    elif tx.expected_from_address:
-        direction = "outgoing"
     decimals = tx.token.decimals if tx.token else None
     explorer = None
     if tx.tx_hash and network.explorer_url:
@@ -465,6 +472,9 @@ async def to_out(
         block_time=tx.block_timestamp,
         confirmations=tx.confirmations,
         finality=f"{network.finality_mode.value}, {network.confirmations_required} blocks",
+        finality_mode=network.finality_mode.value,
+        confirmations_required=network.confirmations_required,
+        is_final=tx.finalized_at is not None and tx.status in (TxStatus.FINALIZED, TxStatus.FAILED),
         failure_reason=tx.failure_reason,
         explorer_url=explorer,
         expected={

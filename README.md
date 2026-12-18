@@ -8,10 +8,10 @@ proof of payment.
 
 Stack: Python 3.12, FastAPI, SQLAlchemy 2 (async) + asyncpg, Alembic, PostgreSQL 16, Redis 7.
 
-> **Status: Phases 1–4 of 7 complete**: foundation, auth, wallet ownership, chain adapters,
+> **Status: Phases 1–5 of 7 complete**: foundation, auth, wallet ownership, chain adapters,
 > real on-chain balances, the token registry workflow, the transaction verification engine,
-> and chain listeners with reorg rollback, replay and balance reconciliation. History, health
-> and admin status views come next.
+> chain listeners with reorg rollback and reconciliation, and transaction history, health and
+> monitoring. The mobile integration guide comes next.
 > See [docs/architecture.md](docs/architecture.md).
 > Not for real funds until the whole build and an independent security review are complete.
 
@@ -41,9 +41,10 @@ Background workers (each also takes `--once` for a single pass):
 uv run python -m app.workers.listener              # chain listeners, all enabled networks
 uv run python -m app.workers.verification          # re-checks unsettled transactions
 uv run python -m app.workers.reconciliation        # balances vs indexed events
+uv run python -m app.workers.monitor               # alert rules, every minute
 ```
 
-Or run everything in containers: `docker compose --profile app up --build` (API + 3 workers).
+Or run everything in containers: `docker compose --profile app up --build` (API + 4 workers).
 Any worker can run as several copies: listeners lock their network's cursor, verification
 claims rows with `SKIP LOCKED`, and reconciliation takes a PostgreSQL advisory lock.
 
@@ -76,6 +77,9 @@ RUN_LIVE=1 uv run pytest tests/test_live_testnets.py -s
 | POST | `/api/v1/auth/logout` | End this session, or all (`{"all_devices": true}`) |
 | GET | `/api/v1/users/me` | Current user |
 | GET / DELETE | `/api/v1/users/me/sessions[/{id}]` | List / revoke sessions |
+| GET | `/api/v1/users/me/security-events` | Login history and security events (`?action=auth.login`) |
+| GET | `/api/v1/notifications` | Transaction status notifications (`?unread_only=true`) |
+| POST | `/api/v1/notifications/{id}/read`, `/notifications/read-all` | Mark read |
 | POST | `/api/v1/wallets` | Register public addresses (unverified) |
 | POST | `/api/v1/wallets/connect` | Get a one-time message to sign |
 | POST | `/api/v1/wallets/verify-ownership` | Submit the signature |
@@ -87,18 +91,23 @@ RUN_LIVE=1 uv run pytest tests/test_live_testnets.py -s
 | POST | `/api/v1/transactions/prepare` | Validate a send (address, decimals, on-chain balance, fee) and get the unsigned call for the wallet to sign |
 | POST | `/api/v1/transactions/submit` | Record the hash the wallet broadcast; details are then read from the chain |
 | POST | `/api/v1/transactions/verify` | Re-check a recorded transaction now |
-| GET | `/api/v1/transactions` | Your transactions (`?network=`, `?status=`, paging) |
+| GET | `/api/v1/transactions` | Your history: `?network= &status=PENDING,CONFIRMED &direction=incoming\|outgoing\|self &token= &wallet_id= &since= &until=`, `?cursor=` paging |
+| GET | `/api/v1/transactions/export` | The same history as CSV (up to 5000 rows) |
 | GET | `/api/v1/transactions/{id}` | One transaction with its events and status history |
 | GET | `/api/v1/transactions/hash/{hash}?network=` | Your record, or a live read-only chain lookup |
-| GET | `/api/v1/blockchain/health` | RPC reachability, head and final block per network |
+| GET | `/api/v1/blockchain/health` | RPC providers and listener (indexer) status per network |
 | GET | `/api/v1/admin/audit-logs`, `/admin/tokens`, `/admin/networks` | Admin only |
 | POST | `/api/v1/admin/tokens`, `/admin/tokens/{id}/verify\|enable\|disable` | Registry workflow (admin) |
 | GET | `/api/v1/admin/indexers` | Listener cursors (admin) |
 | POST | `/api/v1/admin/indexers/{network}/replay` | Re-scan a block range, optionally for one address (admin) |
 | GET / POST | `/api/v1/admin/reconciliation/findings[/{id}/resolve]` | Unexplained balance changes (admin) |
+| GET | `/api/v1/admin/status` | Overview: networks, listeners, workers, backlog, open alerts (admin) |
+| GET / POST | `/api/v1/admin/alerts`, `/admin/alerts/evaluate` | Monitoring alerts (admin) |
+| GET | `/metrics` | Prometheus metrics; off unless `METRICS_TOKEN` is set (bearer token) |
 | GET | `/api/v1/admin/blockchain-status` | Per-provider latency, lag, chain-id check (admin) |
 | GET | `/health/live`, `/health/ready` | Liveness / readiness |
 
+Every response carries `X-Request-ID` (a client-supplied one is kept when well formed).
 Errors always look like `{"error": {"code": "...", "message": "...", "details": ...}}`.
 
 ## Sending USDT (non-custodial flow)

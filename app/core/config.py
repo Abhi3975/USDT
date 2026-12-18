@@ -65,6 +65,14 @@ class Settings(BaseSettings):
     reconcile_interval_seconds: int = Field(default=300, ge=10)
     reconcile_max_replay_blocks_evm: int = Field(default=5000, ge=1)
     reconcile_max_replay_blocks_tron: int = Field(default=600, ge=1)
+    # Monitoring.
+    heartbeat_stale_seconds: int = Field(default=120, ge=10)  # worker silent this long = stalled
+    indexer_lag_alert_seconds: int = Field(default=300, ge=10)
+    verification_backlog_alert_seconds: int = Field(default=1800, ge=60)
+    monitor_interval_seconds: int = Field(default=60, ge=5)
+    alert_webhook_url: SecretStr | None = None  # optional ops webhook (e.g. Slack-compatible)
+    metrics_token: SecretStr | None = None  # enables GET /metrics with "Authorization: Bearer"
+
     # Optional WebSocket endpoints (EVM newHeads) used only to wake the listener early.
     ws_urls: dict[str, str] = Field(default_factory=dict)
 

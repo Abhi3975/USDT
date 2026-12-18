@@ -1,24 +1,27 @@
 import uuid
-from typing import Annotated
+from datetime import datetime
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Header, Query, status
+from fastapi.responses import StreamingResponse
 
 from app.api.deps import DB, Auth, Ctx, Paging
 from app.core.config import get_settings
 from app.core.errors import not_found
 from app.core.rate_limit import enforce
-from app.models.enums import TxStatus
-from app.schemas.common import Page
 from app.schemas.transaction import (
     ChainLookupOut,
     PrepareOut,
     PrepareRequest,
     SubmitRequest,
     TransactionOut,
+    TransactionPage,
     VerifyRequest,
 )
-from app.services import transaction_service, verification_service
+from app.services import history_service, transaction_service, verification_service
+from app.services.history_service import HistoryFilter, parse_statuses
 from app.services.network_service import get_network
+from app.services.wallet_service import get_user_wallet
 
 router = APIRouter(prefix="/transactions", tags=["transactions"])
 
@@ -67,21 +70,74 @@ async def verify(data: VerifyRequest, current: Auth, db: DB):
     return await transaction_service.to_out(db, current.id, tx, detail=True)
 
 
-@router.get("", response_model=Page[TransactionOut])
+async def _history_filter(
+    db, user_id, network, status_filter, direction, token, wallet_id, since, until
+) -> HistoryFilter:
+    net = await get_network(db, network, require_enabled=False) if network else None
+    if wallet_id is not None:
+        await get_user_wallet(db, user_id, wallet_id)  # 404 unless it's yours
+    return HistoryFilter(
+        network=net,
+        statuses=parse_statuses(status_filter),
+        direction=direction,
+        token_contract=token,
+        wallet_id=wallet_id,
+        since=since,
+        until=until,
+    )
+
+
+@router.get("", response_model=TransactionPage)
 async def list_transactions(
     current: Auth,
     db: DB,
     paging: Paging,
     network: str | None = None,
-    status_filter: Annotated[TxStatus | None, Query(alias="status")] = None,
+    status_filter: Annotated[
+        str | None, Query(alias="status", max_length=80, description="e.g. PENDING,CONFIRMED")
+    ] = None,
+    direction: Literal["incoming", "outgoing", "self"] | None = None,
+    token: Annotated[str | None, Query(max_length=64, description="Token contract")] = None,
+    wallet_id: uuid.UUID | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    cursor: Annotated[str | None, Query(max_length=200)] = None,
 ):
-    """Your transactions: ones you submitted and ones touching your wallets' addresses."""
-    net = await get_network(db, network, require_enabled=False) if network else None
-    rows, total = await transaction_service.list_visible(
-        db, current.id, paging.limit, paging.offset, net, status_filter
+    """Your transaction history, newest first: ones you submitted and ones touching addresses
+    you proved you own. Use `next_cursor` for stable paging while new transactions arrive."""
+    f = await _history_filter(
+        db, current.id, network, status_filter, direction, token, wallet_id, since, until
     )
-    items = [await transaction_service.to_out(db, current.id, t) for t in rows]
-    return Page(items=items, total=total, limit=paging.limit, offset=paging.offset)
+    items, total, next_cursor = await history_service.list_history(
+        db, current.id, f, paging.limit, paging.offset, cursor
+    )
+    return TransactionPage(
+        items=items, total=total, limit=paging.limit, offset=paging.offset, next_cursor=next_cursor
+    )
+
+
+@router.get("/export", response_class=StreamingResponse)
+async def export_transactions(
+    current: Auth,
+    db: DB,
+    network: str | None = None,
+    status_filter: Annotated[str | None, Query(alias="status", max_length=80)] = None,
+    direction: Literal["incoming", "outgoing", "self"] | None = None,
+    token: Annotated[str | None, Query(max_length=64)] = None,
+    wallet_id: uuid.UUID | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+):
+    """CSV of your history (same filters, newest first, up to 5000 rows)."""
+    await enforce(f"export:user:{current.id}", 10)
+    f = await _history_filter(
+        db, current.id, network, status_filter, direction, token, wallet_id, since, until
+    )
+    return StreamingResponse(
+        history_service.export_csv(db, current.id, f),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="transactions.csv"'},
+    )
 
 
 @router.get("/hash/{tx_hash}", response_model=TransactionOut | ChainLookupOut)

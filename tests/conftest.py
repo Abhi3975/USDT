@@ -37,7 +37,7 @@ get_settings.cache_clear()
 # sets token_registry.verified_by to NULL.
 _TRUNCATE = (
     "TRUNCATE audit_logs, notifications, transaction_status_history, transaction_events, "
-    "transactions, indexer_blocks, balance_snapshots, reconciliation_findings, "
+    "transactions, indexer_blocks, balance_snapshots, reconciliation_findings, worker_heartbeats, system_alerts, "
     "wallet_challenges, wallet_addresses, wallets, user_sessions, device_sessions, "
     "indexer_cursors"
 )

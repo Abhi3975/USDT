@@ -2,7 +2,13 @@
 
 from app.models.audit import AuditLog
 from app.models.chain import BlockchainNetwork, IndexerCursor, TokenRegistry
-from app.models.indexer import BalanceSnapshot, IndexerBlock, ReconciliationFinding
+from app.models.indexer import (
+    BalanceSnapshot,
+    IndexerBlock,
+    ReconciliationFinding,
+    SystemAlert,
+    WorkerHeartbeat,
+)
 from app.models.transaction import (
     Notification,
     Transaction,
@@ -21,6 +27,7 @@ __all__ = [
     "IndexerCursor",
     "Notification",
     "ReconciliationFinding",
+    "SystemAlert",
     "TokenRegistry",
     "Transaction",
     "TransactionEvent",
@@ -30,4 +37,5 @@ __all__ = [
     "Wallet",
     "WalletAddress",
     "WalletChallenge",
+    "WorkerHeartbeat",
 ]

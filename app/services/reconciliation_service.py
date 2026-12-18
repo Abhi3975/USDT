@@ -35,7 +35,7 @@ from app.models import (
     TransactionEvent,
 )
 from app.models.enums import ChainFamily
-from app.services import audit, indexer_service
+from app.services import audit, heartbeat_service, indexer_service
 from app.services.verification_service import watched_addresses
 
 log = logging.getLogger(__name__)
@@ -232,7 +232,13 @@ async def run_once() -> list[Outcome]:
                     )
                     for address in sorted(await watched_addresses(db, network.id)):
                         work += [(network, t, address) for t in tokens]
-            return [await reconcile_one(n, t, a) for n, t, a in work]
+            outcomes = [await reconcile_one(n, t, a) for n, t, a in work]
+            counts: dict[str, int] = {}
+            for o in outcomes:
+                key = o.result.split(":")[0]
+                counts[key] = counts.get(key, 0) + 1
+            await heartbeat_service.beat("reconciliation", counts)
+            return outcomes
         finally:
             await lock_db.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": LOCK_KEY})
             await lock_db.commit()

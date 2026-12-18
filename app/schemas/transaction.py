@@ -5,6 +5,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from app.models.enums import TokenClassification, TxStatus
+from app.schemas.common import Page
 
 
 class PrepareRequest(BaseModel):
@@ -103,6 +104,9 @@ class TransactionOut(BaseModel):
     block_time: datetime | None
     confirmations: int
     finality: str
+    finality_mode: str
+    confirmations_required: int  # fallback depth; finalized-tag / solidified networks may differ
+    is_final: bool  # the status can no longer change
     failure_reason: str | None
     explorer_url: str | None
     expected: dict[str, Any] | None
@@ -113,6 +117,10 @@ class TransactionOut(BaseModel):
     verification_deferred: bool = False
     events: list[EventOut] | None = None
     history: list[HistoryOut] | None = None
+
+
+class TransactionPage(Page[TransactionOut]):
+    next_cursor: str | None = None  # pass as ?cursor= for the next page (stable under inserts)
 
 
 class ChainLookupOut(BaseModel):

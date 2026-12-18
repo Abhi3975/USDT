@@ -79,5 +79,18 @@ services:
     restart: unless-stopped
     profiles: ["app"]
 
+  monitor:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://usdt:usdt@postgres:5432/usdt
+      REDIS_URL: redis://redis:6379/0
+    command: [".venv/bin/python", "-m", "app.workers.monitor"]
+    depends_on:
+      api:
+        condition: service_started
+    restart: unless-stopped
+    profiles: ["app"]
+
 volumes:
   pgdata:

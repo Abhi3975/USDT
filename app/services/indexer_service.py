@@ -37,7 +37,7 @@ from app.models import (
     TransactionStatusHistory,
 )
 from app.models.enums import ChainFamily, TxStatus
-from app.services import audit, verification_service
+from app.services import audit, heartbeat_service, verification_service
 from app.services.verification_service import _transition, now_utc, watched_addresses
 
 log = logging.getLogger(__name__)
@@ -259,6 +259,24 @@ async def _store_hashes(db, network, name, hashes: dict[int, str]) -> None:
 
 
 async def run_pass(network_key: str) -> PassResult:
+    res = await _run_pass(network_key)
+    if res.action not in ("locked", "disabled"):
+        await heartbeat_service.beat(
+            f"listener:{network_key}",
+            {
+                "action": res.action,
+                "head": res.head,
+                "cursor": res.to_block,
+                "lag": res.lag,
+                "transfers": res.transfers,
+                "error": res.error,
+                "reorg_depth": res.reorg_depth,
+            },
+        )
+    return res
+
+
+async def _run_pass(network_key: str) -> PassResult:
     s = get_settings()
     res = PassResult(network_key, "idle")
     async with get_sessionmaker()() as db:
