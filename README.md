@@ -8,8 +8,9 @@ proof of payment.
 
 Stack: Python 3.12, FastAPI, SQLAlchemy 2 (async) + asyncpg, Alembic, PostgreSQL 16, Redis 7.
 
-> **Status: Phase 1 of 7 complete** (foundation, auth, wallet ownership). Chain connectivity,
-> balances and transaction verification come next. See [docs/architecture.md](docs/architecture.md).
+> **Status: Phases 1–2 of 7 complete**: foundation, auth, wallet ownership, chain adapters,
+> real on-chain balances and the token registry workflow. Transaction verification comes next.
+> See [docs/architecture.md](docs/architecture.md).
 > Not for real funds until the whole build and an independent security review are complete.
 
 ## Run locally
@@ -45,7 +46,14 @@ uv run pytest
 uv run ruff check . && uv run ruff format --check .
 ```
 
-## API (Phase 1)
+Live checks against the real Sepolia and Nile testnets (reads balances through the API and
+re-checks each one, at the same block, against a different RPC provider):
+
+```bash
+RUN_LIVE=1 uv run pytest tests/test_live_testnets.py -s
+```
+
+## API
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -61,10 +69,27 @@ uv run ruff check . && uv run ruff format --check .
 | GET | `/api/v1/wallets`, `/api/v1/wallets/{id}` | List / get wallets |
 | DELETE | `/api/v1/wallets/{id}` | Disconnect (soft delete) |
 | GET | `/api/v1/networks`, `/api/v1/tokens` | Enabled networks / approved tokens |
+| GET | `/api/v1/balances/{network}/{address}` | On-chain balances of any address (`?token=`, `?commitment=latest\|final`, `?refresh=true`) |
+| GET | `/api/v1/wallets/{id}/balances` | On-chain balances of every address in your wallet |
+| GET | `/api/v1/blockchain/health` | RPC reachability, head and final block per network |
 | GET | `/api/v1/admin/audit-logs`, `/admin/tokens`, `/admin/networks` | Admin only |
+| POST | `/api/v1/admin/tokens`, `/admin/tokens/{id}/verify\|enable\|disable` | Registry workflow (admin) |
+| GET | `/api/v1/admin/blockchain-status` | Per-provider latency, lag, chain-id check (admin) |
 | GET | `/health/live`, `/health/ready` | Liveness / readiness |
 
 Errors always look like `{"error": {"code": "...", "message": "...", "details": ...}}`.
+
+## Making a token live (registry workflow)
+
+1. `POST /api/v1/admin/tokens`: network, contract, classification, issuer. The server reads
+   symbol, name and decimals from the contract and stores the entry **disabled**.
+2. Check the address against the issuer's official documentation and a trusted explorer.
+3. `POST /api/v1/admin/tokens/{id}/verify` with where you checked and the issuer's stated
+   decimals. The contract is re-read; registry, chain and issuer decimals must all agree.
+4. `POST /api/v1/admin/tokens/{id}/enable`. Every step is in the audit log.
+
+The two testnet test tokens (Sepolia and Nile) and the mainnet USDT entries are seeded disabled
+and go through the same steps.
 
 ## Security notes
 

@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
 from app.api.v1.router import api_router
+from app.chains.registry import close_adapters
 from app.core.config import get_settings
 from app.core.errors import AppError, install_error_handlers
 from app.db.session import dispose_engine, get_sessionmaker
@@ -14,6 +15,7 @@ from app.db.session import dispose_engine, get_sessionmaker
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     yield
+    await close_adapters()
     await dispose_engine()
 
 

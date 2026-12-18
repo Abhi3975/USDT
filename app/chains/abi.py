@@ -1,0 +1,55 @@
+"""The few ABI pieces the token adapters need. Selectors are keccak256 of the signature."""
+
+from eth_abi import decode
+from eth_utils import keccak
+
+SEL_BALANCE_OF = "0x70a08231"  # balanceOf(address)
+SEL_DECIMALS = "0x313ce567"  # decimals()
+SEL_SYMBOL = "0x95d89b41"  # symbol()
+SEL_NAME = "0x06fdde03"  # name()
+
+assert keccak(text="balanceOf(address)")[:4].hex() == SEL_BALANCE_OF[2:]
+
+
+class AbiDecodeError(ValueError):
+    pass
+
+
+def encode_address_arg(addr20: bytes) -> str:
+    """One address argument, left-padded to 32 bytes, as hex without 0x."""
+    if len(addr20) != 20:
+        raise ValueError("address must be 20 bytes")
+    return addr20.rjust(32, b"\0").hex()
+
+
+def decode_uint256(hex_data: str) -> int:
+    data = hex_data[2:] if hex_data.startswith("0x") else hex_data
+    if len(data) < 64:
+        raise AbiDecodeError(f"expected 32 bytes, got {len(data) // 2}")
+    return int(data[:64], 16)
+
+
+def decode_string(hex_data: str) -> str:
+    """ABI string, or bytes32 for old tokens that return their symbol that way."""
+    raw = bytes.fromhex(hex_data[2:] if hex_data.startswith("0x") else hex_data)
+    if len(raw) == 32:
+        return raw.rstrip(b"\0").decode("utf-8", "replace")
+    try:
+        return decode(["string"], raw)[0]
+    except Exception as exc:
+        raise AbiDecodeError("not an ABI string") from exc
+
+
+def format_units(raw: int, decimals: int, min_fraction: int = 2) -> str:
+    """Integer base units to a decimal string, without floating point.
+
+    format_units(250_000_000, 6) == "250.00"; format_units(1_234_567, 6) == "1.234567"
+    """
+    if raw < 0:
+        raise ValueError("negative amount")
+    if decimals == 0:
+        return str(raw)
+    whole, frac = divmod(raw, 10**decimals)
+    frac_s = str(frac).rjust(decimals, "0").rstrip("0")
+    frac_s = frac_s.ljust(min(min_fraction, decimals), "0")
+    return f"{whole}.{frac_s}" if frac_s else str(whole)

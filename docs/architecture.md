@@ -56,6 +56,36 @@ Compatibility is pinned by tests using signatures produced by TronWeb 6.5.1 and 
 | Audit and status history can't be rewritten | triggers reject UPDATE / DELETE |
 | No key material | no column exists that could hold it |
 
+## Chain adapters (Phase 2)
+
+`app/chains/` talks to the chains directly over HTTP. No explorer APIs and no hosted indexers.
+
+- **Provider pool** (`rpc.py`): endpoints are tried in order. Timeouts, HTTP errors, 429s and
+  non-JSON answers fail over to the next endpoint and put the failed one in an exponential
+  cooldown (max 60 s). A reverted call is a real answer from the chain and is not retried
+  elsewhere. Only hostnames are logged or returned, since URLs may contain provider keys.
+  Pattern adapted from Bitcart's `MultipleProviderRPC` (MIT), rewritten without web3.py.
+- **EVM** (`evm.py`): checks `eth_chainId` on first use of every endpoint; an endpoint on the
+  wrong chain is disabled and never used for data. Every `eth_call` is pinned to an explicit
+  block number, so the reported block is exactly the state the balance came from. `final` uses
+  the `finalized` tag, falling back to head − confirmations where the tag is unsupported.
+- **TRON** (`tron.py`): java-tron HTTP API. `final` reads solidified state (`/walletsolidity`).
+  TRON's constant-call API doesn't say which block it executed against (its `ref_block` is only
+  the transaction reference block, which trails the head; checked against live Nile), so each
+  read is bracketed by the head block before and after, and accepted only if both are the same.
+- **Balances** (`services/balance_service.py`): only enabled registry tokens are read; any other
+  contract is rejected. Decimals are read from the contract at the same block and must equal the
+  registry, or the balance is withheld (`token_misconfigured`). If every provider fails the
+  answer is 503, never a cached-forever or made-up number. A 10-second cache is optional;
+  `refresh=true` bypasses it.
+
+Verified live: the API's balance equals an independent `balanceOf` at the same block from a
+different provider (Sepolia latest + finalized, Nile solidified): `tests/test_live_testnets.py`.
+
+Known limits: Nile has a single public provider (TronGrid). The defaults are free public
+endpoints; production needs paid endpoints via `RPC_URLS`. TRON endpoints are trusted by
+configuration (TRON has no chain id to check).
+
 ## Seeded registry
 
 | Network | Enabled | Finality policy |
@@ -64,7 +94,8 @@ Compatibility is pinned by tests using signatures produced by TronWeb 6.5.1 and 
 | tron, tron-nile | yes | solidified blocks (19) |
 | bsc, bsc-testnet | **no**, awaiting client approval | 15 confirmations |
 
-Token entries are seeded **disabled and unverified**: USDT on Ethereum and TRON
+Token entries are seeded **disabled and unverified**: test USDT on Sepolia and Nile
+(`test_token`, no value), USDT on Ethereum and TRON
 (`tether_issued`, 6 decimals) and Binance-Peg BSC-USD (`bridged_pegged`, issued by Binance, not
 Tether, 18 decimals). Each must be checked against the issuer's documentation and trusted
 explorers before an admin records the verification and enables it.
@@ -74,8 +105,8 @@ explorers before an admin records the verification and enables it.
 | Phase | Scope | Status |
 |---|---|---|
 | 1 | Foundation: schema + migrations, auth, sessions, roles, audit, wallet ownership | **done** |
-| 2 | Token registry admin flow, chain adapters (primary + backup RPC), on-chain balances | next |
-| 3 | Verification engine: receipts, Transfer logs, finality, status model, prepare/submit/verify | |
+| 2 | Token registry admin flow, chain adapters (primary + backup RPC), on-chain balances | **done** |
+| 3 | Verification engine: receipts, Transfer logs, finality, status model, prepare/submit/verify | next |
 | 4 | Listeners, reconciliation, reorg rollback, idempotent processing | |
 | 5 | Transaction history, blockchain health, admin status | |
 | 6 | Mobile integration guide and samples (WDK, Trust Wallet Core, WalletConnect, TronLink) | |

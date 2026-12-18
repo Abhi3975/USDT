@@ -113,3 +113,29 @@ async def make_admin(db, email: str) -> None:
 @pytest.fixture
 def evm_account():
     return Account.create()
+
+
+@pytest.fixture
+async def chain():
+    """Route every network to an in-memory fake chain for the duration of a test."""
+    from app.chains.registry import override_adapter_factory
+    from app.core.cache import get_cache
+    from tests.fake_chain import FakeChain
+
+    fake = FakeChain()
+    override_adapter_factory(fake.adapter)
+    await get_cache().clear()
+    yield fake
+    override_adapter_factory(None)
+    await get_cache().clear()
+
+
+async def enable_token(db, contract: str) -> None:
+    await db.execute(
+        text(
+            "UPDATE token_registry SET verified_at = now(), verification_source = 'test fixture', "
+            "enabled = true WHERE contract_address = :c"
+        ),
+        {"c": contract},
+    )
+    await db.commit()

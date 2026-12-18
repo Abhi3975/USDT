@@ -35,6 +35,16 @@ class Settings(BaseSettings):
     rate_limit_auth_per_window: int = 10
     rate_limit_challenge_per_window: int = 20
 
+    # Blockchain RPC endpoints, tried in order with failover. RPC_URLS (JSON) overrides per network,
+    # e.g. {"ethereum": ["https://eth-mainnet.g.alchemy.com/v2/KEY", "https://..."]}.
+    # The defaults are free public endpoints without credentials: fine for development and
+    # testnets, too rate-limited for production.
+    rpc_urls: dict[str, list[str]] = {}
+    trongrid_api_key: SecretStr | None = None  # sent only to *.trongrid.io hosts
+    rpc_timeout_seconds: float = Field(default=8.0, ge=1, le=60)
+    balance_cache_ttl_seconds: int = Field(default=10, ge=0, le=300)
+    rate_limit_balance_per_window: int = 60
+
     # Only enable behind a proxy you control, otherwise clients can spoof their IP.
     trust_proxy_headers: bool = False
     cors_origins: list[str] = []
@@ -49,6 +59,24 @@ class Settings(BaseSettings):
         ):
             raise ValueError("APP_URI must use https:// outside development")
         return self
+
+
+DEFAULT_RPC_URLS: dict[str, list[str]] = {
+    "ethereum": ["https://ethereum-rpc.publicnode.com", "https://eth.drpc.org"],
+    "ethereum-sepolia": ["https://ethereum-sepolia-rpc.publicnode.com", "https://sepolia.drpc.org"],
+    "tron": ["https://api.trongrid.io", "https://tron-rpc.publicnode.com"],
+    "tron-nile": ["https://nile.trongrid.io"],
+    "bsc": ["https://bsc-rpc.publicnode.com", "https://bsc-dataseed.bnbchain.org"],
+    "bsc-testnet": [
+        "https://bsc-testnet-rpc.publicnode.com",
+        "https://data-seed-prebsc-1-s1.bnbchain.org:8545",
+    ],
+}
+
+
+def rpc_urls_for(network_key: str) -> list[str]:
+    configured = get_settings().rpc_urls.get(network_key)
+    return list(configured) if configured else list(DEFAULT_RPC_URLS.get(network_key, []))
 
 
 @lru_cache
