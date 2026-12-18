@@ -1,0 +1,82 @@
+# Architecture
+
+## Principle
+
+The backend is **non-custodial**. It stores public addresses and application records only. It
+never receives, stores or derives private keys or recovery phrases, and it never signs a
+transaction for a user. The blockchain is the source of truth for balances and transfers; the
+database is an indexed view of it.
+
+```
+ Mobile app (keys stay on the device: WDK / Trust Wallet Core / WalletConnect / TronLink)
+     |  HTTPS, versioned REST (/api/v1), JWT access token
+     v
+ FastAPI ──> PostgreSQL (users, sessions, wallets, registry, transactions, audit)
+     |   └─> Redis (rate limits; job coordination from Phase 4)
+     v
+ Chain adapters (Phase 2): Ethereum · TRON · BNB Smart Chain (if approved)
+     ^
+ Workers (Phases 3-4): chain listeners · verification_worker · reconciliation_worker
+```
+
+## Wallet ownership proof
+
+1. `POST /api/v1/wallets/connect` with network + address. The server returns a one-time message
+   containing its domain, URI, network, address, a random nonce, the challenge id and an expiry
+   (5 minutes by default). The message states that signing it cannot move funds.
+2. The wallet signs that exact text:
+   - EVM: EIP-191 `personal_sign` (MetaMask, WalletConnect, Trust Wallet, ethers `signMessage`).
+   - TRON: TronWeb `signMessageV2` (TronLink, WalletConnect-TRON).
+3. `POST /api/v1/wallets/verify-ownership` with the challenge id and signature. The server
+   recovers the signer and requires it to equal the address. Challenges are single-use, expire,
+   belong to one user, and lock after 5 failed attempts.
+
+Compatibility is pinned by tests using signatures produced by TronWeb 6.5.1 and ethers 6.17.
+
+## Authentication
+
+- Passwords: Argon2id.
+- Access token: JWT (HS256, 15 min) with issuer, audience, session id. Every request also checks
+  the session row, so logout and revocation take effect immediately.
+- Refresh token: opaque `<session_id>.<secret>`, only its SHA-256 stored. Rotated on every use.
+  Presenting an already-rotated token revokes the whole session (theft detection).
+- Rate limits on register / login (per IP and per email) / refresh / challenge creation.
+- Audit log for logins (success and failure), refresh reuse, session revocation, wallet
+  registration, ownership checks and disconnects. Audit rows never contain passwords, tokens or
+  signatures.
+
+## Database rules enforced by PostgreSQL itself
+
+| Rule | How |
+|---|---|
+| Token amounts never floating point | `NUMERIC(78,0)` base units (fits uint256) |
+| A token can't be enabled until verified | CHECK `enabled_requires_verification` on `token_registry` |
+| One record per on-chain event | UNIQUE (network, tx hash, log index) on `transaction_events` |
+| One record per transaction | UNIQUE (network, tx hash) on `transactions` |
+| Audit and status history can't be rewritten | triggers reject UPDATE / DELETE |
+| No key material | no column exists that could hold it |
+
+## Seeded registry
+
+| Network | Enabled | Finality policy |
+|---|---|---|
+| ethereum, ethereum-sepolia | yes | `finalized` block tag (fallback 12 confirmations) |
+| tron, tron-nile | yes | solidified blocks (19) |
+| bsc, bsc-testnet | **no**, awaiting client approval | 15 confirmations |
+
+Token entries are seeded **disabled and unverified**: USDT on Ethereum and TRON
+(`tether_issued`, 6 decimals) and Binance-Peg BSC-USD (`bridged_pegged`, issued by Binance, not
+Tether, 18 decimals). Each must be checked against the issuer's documentation and trusted
+explorers before an admin records the verification and enables it.
+
+## Phase plan
+
+| Phase | Scope | Status |
+|---|---|---|
+| 1 | Foundation: schema + migrations, auth, sessions, roles, audit, wallet ownership | **done** |
+| 2 | Token registry admin flow, chain adapters (primary + backup RPC), on-chain balances | next |
+| 3 | Verification engine: receipts, Transfer logs, finality, status model, prepare/submit/verify | |
+| 4 | Listeners, reconciliation, reorg rollback, idempotent processing | |
+| 5 | Transaction history, blockchain health, admin status | |
+| 6 | Mobile integration guide and samples (WDK, Trust Wallet Core, WalletConnect, TronLink) | |
+| 7 | Acceptance tests on testnets, runbook | |
