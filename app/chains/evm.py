@@ -11,11 +11,15 @@ from app.chains.abi import (
     SEL_DECIMALS,
     SEL_NAME,
     SEL_SYMBOL,
+    TRANSFER_TOPIC,
     AbiDecodeError,
     decode_string,
     decode_uint256,
     encode_address_arg,
+    encode_transfer,
+    topic_to_address20,
 )
+from app.chains.addresses import InvalidAddressError, normalize_evm_address
 from app.chains.rpc import (
     ChainCallError,
     Endpoint,
@@ -23,7 +27,16 @@ from app.chains.rpc import (
     ProviderPool,
     WrongChainError,
 )
-from app.chains.types import BlockRef, Commitment, ProviderHealth, TokenBalanceRead, TokenMetadata
+from app.chains.types import (
+    BlockRef,
+    Commitment,
+    FeeEstimate,
+    ProviderHealth,
+    TokenBalanceRead,
+    TokenMetadata,
+    TransferLog,
+    TxObservation,
+)
 from app.models.enums import FinalityMode
 
 _REVERT_HINTS = ("revert", "invalid opcode", "out of gas")
@@ -170,6 +183,143 @@ class EvmAdapter:
                 )
             )
         return out
+
+    # -- transactions ---------------------------------------------------------------------------
+
+    @staticmethod
+    def decode_transfers(logs: list[dict]) -> list[TransferLog]:
+        """Transfer(address,address,uint256) events only (ERC-721 has 4 topics and is skipped)."""
+        out = []
+        for log in logs:
+            topics = log.get("topics") or []
+            if log.get("removed") or len(topics) != 3 or topics[0].lower() != TRANSFER_TOPIC:
+                continue
+            try:
+                out.append(
+                    TransferLog(
+                        log_index=int(log["logIndex"], 16),
+                        contract=normalize_evm_address(log["address"]),
+                        from_address=normalize_evm_address(
+                            "0x" + topic_to_address20(topics[1]).hex()
+                        )
+                        if int(topics[1], 16)
+                        else "0x" + "0" * 40,  # mint
+                        to_address=normalize_evm_address("0x" + topic_to_address20(topics[2]).hex())
+                        if int(topics[2], 16)
+                        else "0x" + "0" * 40,  # burn
+                        amount=int(log.get("data") or "0x0", 16),
+                        raw={k: log.get(k) for k in ("address", "topics", "data", "logIndex")},
+                    )
+                )
+            except (AbiDecodeError, InvalidAddressError, KeyError, ValueError):
+                continue  # malformed log: never guess
+        return out
+
+    async def observe_transaction(self, tx_hash: str) -> TxObservation:
+        async def read(ep: Endpoint) -> TxObservation:
+            await self._ensure_identity(ep)
+            head = await self._block(ep, "latest")
+            tx = await self._rpc(ep, "eth_getTransactionByHash", [tx_hash])
+            receipt = await self._rpc(ep, "eth_getTransactionReceipt", [tx_hash])
+            sender = normalize_evm_address(tx["from"]) if tx else None
+            nonce = int(tx["nonce"], 16) if tx else None
+            if not receipt or not receipt.get("blockNumber"):
+                return TxObservation(
+                    tx_hash,
+                    found=tx is not None,
+                    mined=False,
+                    success=None,
+                    failure_reason=None,
+                    sender=sender,
+                    nonce=nonce,
+                    block=None,
+                    canonical=False,
+                    confirmations=0,
+                    final=False,
+                    head_block=head.number,
+                    transfers=[],
+                    provider=ep.host,
+                    raw={},
+                )
+            number = int(receipt["blockNumber"], 16)
+            at_height = await self._block(ep, hex(number))
+            canonical = at_height.hash.lower() == receipt["blockHash"].lower()
+            confirmations = max(0, head.number - number + 1)
+            final = False
+            if canonical:
+                if self.finality_mode == FinalityMode.FINALIZED_TAG:
+                    final = (await self._final_block(ep)).number >= number
+                else:
+                    final = confirmations >= self.confirmations
+            success = receipt.get("status") == "0x1"
+            return TxObservation(
+                tx_hash,
+                found=True,
+                mined=True,
+                success=success,
+                failure_reason=None if success else "execution reverted (receipt status 0)",
+                sender=sender or normalize_evm_address(receipt["from"]),
+                nonce=nonce,
+                block=BlockRef(number, receipt["blockHash"], at_height.timestamp),
+                canonical=canonical,
+                confirmations=confirmations,
+                final=final,
+                head_block=head.number,
+                transfers=self.decode_transfers(receipt.get("logs") or []) if success else [],
+                provider=ep.host,
+                raw={
+                    k: receipt.get(k)
+                    for k in (
+                        "status",
+                        "blockNumber",
+                        "blockHash",
+                        "from",
+                        "to",
+                        "gasUsed",
+                        "effectiveGasPrice",
+                        "transactionIndex",
+                    )
+                },
+            )
+
+        return await self.pool.run(read)
+
+    async def nonce_used(self, address: str, nonce: int) -> bool:
+        async def read(ep: Endpoint) -> bool:
+            await self._ensure_identity(ep)
+            return (
+                int(await self._rpc(ep, "eth_getTransactionCount", [address, "latest"]), 16) > nonce
+            )
+
+        return await self.pool.run(read)
+
+    async def estimate_transfer(
+        self, contract: str, sender: str, recipient: str, amount: int
+    ) -> FeeEstimate:
+        data = "0x" + encode_transfer(bytes.fromhex(recipient[2:]), amount)
+
+        async def read(ep: Endpoint) -> FeeEstimate:
+            await self._ensure_identity(ep)
+            gas = int(
+                await self._rpc(
+                    ep, "eth_estimateGas", [{"from": sender, "to": contract, "data": data}]
+                ),
+                16,
+            )
+            gas_price = int(await self._rpc(ep, "eth_gasPrice", []), 16)
+            balance = int(await self._rpc(ep, "eth_getBalance", [sender, "latest"]), 16)
+            gas_limit = gas * 12 // 10  # 20 % headroom
+            fee = gas_limit * gas_price
+            return FeeEstimate(
+                native_symbol="",
+                fee_raw=fee,
+                native_decimals=18,
+                native_balance_raw=balance,
+                sufficient=balance >= fee,
+                details={"gas_estimate": gas, "gas_limit": gas_limit, "gas_price_wei": gas_price},
+            )
+
+        return await self.pool.run(read)
 
     async def aclose(self) -> None:
         return None

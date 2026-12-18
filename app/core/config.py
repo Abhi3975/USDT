@@ -45,6 +45,15 @@ class Settings(BaseSettings):
     balance_cache_ttl_seconds: int = Field(default=10, ge=0, le=300)
     rate_limit_balance_per_window: int = 60
 
+    # Transaction verification.
+    # A submitted hash the chain has never shown is marked DROPPED after this long. EVM mempools can
+    # hold a transaction for a long time; TRON transactions expire about a minute after signing.
+    drop_after_seconds_evm: int = Field(default=3600, ge=60)
+    drop_after_seconds_tron: int = Field(default=300, ge=60)
+    intent_ttl_seconds: int = Field(default=900, ge=60, le=3600)  # prepared transfers
+    verify_interval_seconds: int = Field(default=10, ge=1)  # worker re-check spacing per tx
+    rate_limit_tx_per_window: int = 30
+
     # Only enable behind a proxy you control, otherwise clients can spoof their IP.
     trust_proxy_headers: bool = False
     cors_origins: list[str] = []

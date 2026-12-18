@@ -8,8 +8,6 @@ SEL_DECIMALS = "0x313ce567"  # decimals()
 SEL_SYMBOL = "0x95d89b41"  # symbol()
 SEL_NAME = "0x06fdde03"  # name()
 
-assert keccak(text="balanceOf(address)")[:4].hex() == SEL_BALANCE_OF[2:]
-
 
 class AbiDecodeError(ValueError):
     pass
@@ -53,3 +51,26 @@ def format_units(raw: int, decimals: int, min_fraction: int = 2) -> str:
     frac_s = str(frac).rjust(decimals, "0").rstrip("0")
     frac_s = frac_s.ljust(min(min_fraction, decimals), "0")
     return f"{whole}.{frac_s}" if frac_s else str(whole)
+
+
+SEL_TRANSFER = "0xa9059cbb"  # transfer(address,uint256)
+TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+
+
+def encode_transfer(to20: bytes, amount: int) -> str:
+    """Calldata for transfer(to, amount), hex without 0x."""
+    if not 0 < amount < 2**256:
+        raise ValueError("amount out of range")
+    return SEL_TRANSFER[2:] + encode_address_arg(to20) + format(amount, "064x")
+
+
+def topic_to_address20(topic: str) -> bytes:
+    t = topic[2:] if topic.startswith("0x") else topic
+    if len(t) != 64 or int(t[:24] or "0", 16) != 0:
+        raise AbiDecodeError("topic is not an address")
+    return bytes.fromhex(t[24:])
+
+
+assert keccak(text="balanceOf(address)")[:4].hex() == SEL_BALANCE_OF[2:]
+assert keccak(text="transfer(address,uint256)")[:4].hex() == SEL_TRANSFER[2:]
+assert "0x" + keccak(text="Transfer(address,address,uint256)").hex() == TRANSFER_TOPIC

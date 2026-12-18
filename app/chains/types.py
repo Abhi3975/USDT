@@ -54,4 +54,55 @@ class ChainAdapter(Protocol):
 
     async def health(self) -> list[ProviderHealth]: ...
 
+    async def observe_transaction(self, tx_hash: str) -> "TxObservation": ...
+
+    async def nonce_used(self, address: str, nonce: int) -> bool: ...
+
+    async def estimate_transfer(
+        self, contract: str, sender: str, recipient: str, amount: int
+    ) -> "FeeEstimate": ...
+
     async def aclose(self) -> None: ...
+
+
+@dataclass(frozen=True)
+class TransferLog:
+    """A decoded Transfer(address,address,uint256) event. Contract and addresses are normalised."""
+
+    log_index: int
+    contract: str
+    from_address: str
+    to_address: str
+    amount: int
+    raw: dict
+
+
+@dataclass
+class TxObservation:
+    """What the chain says about one transaction hash, read from a single provider."""
+
+    tx_hash: str
+    found: bool  # the node knows the transaction (pending or mined)
+    mined: bool  # included in a block
+    success: bool | None  # execution result, None until mined
+    failure_reason: str | None
+    sender: str | None
+    nonce: int | None  # EVM only (used to detect replacement)
+    block: BlockRef | None
+    canonical: bool  # the block is still the chain's block at that height
+    confirmations: int
+    final: bool  # meets the network's finality policy
+    head_block: int
+    transfers: list[TransferLog]
+    provider: str
+    raw: dict  # compact receipt summary kept for audit
+
+
+@dataclass(frozen=True)
+class FeeEstimate:
+    native_symbol: str
+    fee_raw: int  # in the native coin's base unit (wei / sun)
+    native_decimals: int
+    native_balance_raw: int
+    sufficient: bool
+    details: dict  # gas limit and price, or energy and bandwidth

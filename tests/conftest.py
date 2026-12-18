@@ -53,6 +53,13 @@ def _alembic(*args: str) -> None:
 
 @pytest.fixture(scope="session", autouse=True)
 async def database():
+    # Clear rows a crashed earlier run may have left, so the downgrade can't trip over them.
+    async with get_sessionmaker()() as db:
+        exists = await db.scalar(text("SELECT to_regclass('public.transactions') IS NOT NULL"))
+        if exists:
+            await db.execute(text(_TRUNCATE))
+            await db.commit()
+    await dispose_engine()
     _alembic("downgrade", "base")
     _alembic("upgrade", "head")
     yield

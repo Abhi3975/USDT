@@ -16,9 +16,10 @@ from sqlalchemy import (
     func,
 )
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, Timestamps, UUIDPk, str_enum
+from app.models.chain import BlockchainNetwork, TokenRegistry
 from app.models.enums import NotificationStatus, TxDirection, TxStatus
 
 # uint256 needs up to 78 decimal digits. Amounts are always integer base units: never floats.
@@ -26,7 +27,11 @@ UINT256 = Numeric(78, 0)
 
 
 class Transaction(UUIDPk, Timestamps, Base):
-    """One on-chain transaction (network + hash). Everything here is derived from chain data."""
+    """One on-chain transaction (network + hash). Chain-derived fields come only from chain data.
+
+    A row in status CREATED is a prepared transfer (no hash yet). Its expected_* fields record
+    what the user approved, and verification requires the on-chain transfer to match them.
+    """
 
     __tablename__ = "transactions"
 
@@ -36,7 +41,7 @@ class Transaction(UUIDPk, Timestamps, Base):
     token_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("token_registry.id", ondelete="RESTRICT")
     )
-    tx_hash: Mapped[str] = mapped_column(String(80), nullable=False)
+    tx_hash: Mapped[str | None] = mapped_column(String(80))
     from_address: Mapped[str | None] = mapped_column(String(64))
     to_address: Mapped[str | None] = mapped_column(String(64))
     amount_raw: Mapped[int | None] = mapped_column(UINT256)
@@ -58,11 +63,30 @@ class Transaction(UUIDPk, Timestamps, Base):
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finalized_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     raw_receipt: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    first_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    sender_nonce: Mapped[int | None] = mapped_column(BigInteger)
+    # Prepared-transfer intent (what the user approved in the app).
+    expected_from_address: Mapped[str | None] = mapped_column(String(64))
+    expected_to_address: Mapped[str | None] = mapped_column(String(64))
+    expected_amount_raw: Mapped[int | None] = mapped_column(UINT256)
+    intent_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    network: Mapped[BlockchainNetwork] = relationship(lazy="joined")
+    token: Mapped[TokenRegistry | None] = relationship(lazy="joined")
 
     __table_args__ = (
         UniqueConstraint("network_id", "tx_hash", name="uq_transactions_network_hash"),
-        Index("ix_transactions_status", "status"),
+        Index("ix_transactions_status_checked", "status", "last_checked_at"),
         CheckConstraint("amount_raw IS NULL OR amount_raw >= 0", name="amount_non_negative"),
+        CheckConstraint(
+            "expected_amount_raw IS NULL OR expected_amount_raw > 0",
+            name="expected_amount_positive",
+        ),
+        # Only prepared (or expired-unsubmitted) transfers may lack a hash.
+        CheckConstraint(
+            "tx_hash IS NOT NULL OR status IN ('CREATED', 'DROPPED')", name="hash_required"
+        ),
     )
 
 

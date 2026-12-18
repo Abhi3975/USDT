@@ -137,3 +137,119 @@ async def test_live_registry_flow_and_balances(client, db):
             f"providers={h['providers_ok']}/{h['providers_total']}"
         )
     assert {h["network"]: h["status"] for h in health}["ethereum-sepolia"] in ("ok", "degraded")
+
+
+# -- Phase 3: verification against real transactions ----------------------------------------------
+
+
+async def recent_sepolia_transfer() -> dict:
+    async with httpx.AsyncClient(timeout=15) as c:
+        rpc = INDEPENDENT_SEPOLIA[1]
+
+        async def call(method, params):
+            r = await c.post(
+                rpc, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+            )
+            return r.json()["result"]
+
+        head = int(await call("eth_blockNumber", []), 16)
+        logs = await call(
+            "eth_getLogs",
+            [
+                {
+                    "address": SEP_USDT,
+                    "fromBlock": hex(head - 5000),
+                    "toBlock": hex(head),
+                    "topics": [
+                        "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+                    ],
+                }
+            ],
+        )
+    assert logs, "no recent transfers found"
+    return logs[0]  # oldest in range: likely finalized
+
+
+async def recent_nile_transfer() -> dict:
+    async with httpx.AsyncClient(timeout=15) as c:
+        r = await c.get(
+            f"https://nile.trongrid.io/v1/contracts/{NILE_USDT}/events",
+            params={"event_name": "Transfer", "limit": 20, "only_confirmed": "true"},
+        )
+    data = r.json()["data"]
+    assert data, "no recent Nile transfers"
+    return data[-1]
+
+
+async def _verify_row(db, network_key: str, tx_hash: str):
+    """Record a hash with no submitting wallet and run the engine, like an indexer would."""
+    import uuid
+
+    from sqlalchemy import select
+
+    from app.models import BlockchainNetwork, Transaction
+    from app.models.enums import TxStatus
+    from app.services import verification_service
+
+    net = await db.scalar(select(BlockchainNetwork).where(BlockchainNetwork.key == network_key))
+    tx = Transaction(
+        id=uuid.uuid4(), network_id=net.id, network=net, tx_hash=tx_hash, status=TxStatus.PENDING
+    )
+    db.add(tx)
+    await db.commit()
+    locked = await verification_service.lock_transaction(db, tx.id)
+    return await verification_service.verify(db, locked)
+
+
+async def test_live_verify_real_sepolia_transfer(client, db):
+    from tests.conftest import enable_token
+
+    await enable_token(db, SEP_USDT)
+    log = await recent_sepolia_transfer()
+    tx = await _verify_row(db, "ethereum-sepolia", log["transactionHash"])
+    assert tx.status.value in ("CONFIRMED", "FINALIZED"), tx.failure_reason
+    assert tx.block_number == int(log["blockNumber"], 16)
+    assert tx.block_hash.lower() == log["blockHash"].lower()
+    assert int(tx.amount_raw) == int(log["data"], 16)
+    assert tx.to_address.lower() == "0x" + log["topics"][2][-40:]
+    print(
+        f"\nsepolia {log['transactionHash']} -> {tx.status.value}, block {tx.block_number}, "
+        f"{tx.confirmations} confs, amount {tx.amount_raw}"
+    )
+
+    # The read-only lookup for a random user agrees.
+    t = await signup(client)
+    r = await client.get(
+        f"/api/v1/transactions/hash/{log['transactionHash']}",
+        headers=t["headers"],
+        params={"network": "ethereum-sepolia"},
+    )
+    assert r.status_code == 200 and r.json()["mined"] and r.json()["approved_transfers"]
+
+
+async def test_live_verify_real_nile_transfer(db):
+    from tests.conftest import enable_token
+
+    await enable_token(db, NILE_USDT)
+    ev = await recent_nile_transfer()
+    tx = await _verify_row(db, "tron-nile", ev["transaction_id"])
+    assert tx.status.value == "FINALIZED", tx.failure_reason  # only_confirmed => solidified
+    assert tx.block_number == ev["block_number"]
+    assert int(tx.amount_raw) == int(ev["result"]["value"])
+    print(
+        f"\nnile {ev['transaction_id']} -> {tx.status.value}, block {tx.block_number}, "
+        f"amount {tx.amount_raw}"
+    )
+
+
+async def test_live_unknown_hash_is_not_found(client, db):
+    from tests.conftest import enable_token
+
+    await enable_token(db, SEP_USDT)
+    t = await signup(client)
+    r = await client.get(
+        "/api/v1/transactions/hash/0x" + "ab" * 32,
+        headers=t["headers"],
+        params={"network": "ethereum-sepolia"},
+    )
+    assert r.status_code == 200 and r.json()["found"] is False

@@ -12,14 +12,35 @@ and a call takes a fraction of that, so retries are rare.
 from typing import Any
 
 from app.chains.abi import (
+    TRANSFER_TOPIC,
     AbiDecodeError,
     decode_string,
     decode_uint256,
     encode_address_arg,
+    encode_transfer,
+    topic_to_address20,
 )
-from app.chains.addresses import tron_address_to_bytes20
+from app.chains.addresses import (
+    InvalidAddressError,
+    normalize_tron_address,
+    tron_address_from_bytes20,
+    tron_address_to_bytes20,
+)
 from app.chains.rpc import ChainCallError, Endpoint, ProviderError, ProviderPool
-from app.chains.types import BlockRef, Commitment, ProviderHealth, TokenBalanceRead, TokenMetadata
+from app.chains.types import (
+    BlockRef,
+    Commitment,
+    FeeEstimate,
+    ProviderHealth,
+    TokenBalanceRead,
+    TokenMetadata,
+    TransferLog,
+    TxObservation,
+)
+
+TRANSFER_TOPIC_HEX = TRANSFER_TOPIC[2:]
+BANDWIDTH_PER_TRC20_TRANSFER = 345  # bytes, typical for a TRC-20 transfer transaction
+SUN_PER_BANDWIDTH = 1000
 
 # Read-only calls need some caller address; this is TRON's well-known all-zero (burn) address.
 READ_CALLER = "T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb"
@@ -146,6 +167,184 @@ class TronAdapter:
                 )
             )
         return out
+
+    # -- transactions ---------------------------------------------------------------------------
+
+    @staticmethod
+    def decode_transfers(logs: list[dict]) -> list[TransferLog]:
+        """TRON logs carry no index; the position in the receipt's log list is the event index."""
+        out = []
+        for index, log in enumerate(logs):
+            topics = log.get("topics") or []
+            if len(topics) != 3 or topics[0].lower() != TRANSFER_TOPIC_HEX:
+                continue
+            try:
+                out.append(
+                    TransferLog(
+                        log_index=index,
+                        contract=tron_address_from_bytes20(bytes.fromhex(log["address"][-40:])),
+                        from_address=tron_address_from_bytes20(topic_to_address20(topics[1])),
+                        to_address=tron_address_from_bytes20(topic_to_address20(topics[2])),
+                        amount=int(log.get("data") or "0", 16),
+                        raw=log,
+                    )
+                )
+            except (AbiDecodeError, InvalidAddressError, KeyError, ValueError):
+                continue
+        return out
+
+    async def observe_transaction(self, tx_hash: str) -> TxObservation:
+        async def read(ep: Endpoint) -> TxObservation:
+            head = await self._now_block(ep, solid=False)
+            info = await self._post(ep, "/wallet/gettransactioninfobyid", {"value": tx_hash})
+            tx = await self._post(
+                ep, "/wallet/gettransactionbyid", {"value": tx_hash, "visible": True}
+            )
+            sender = None
+            try:
+                owner = tx["raw_data"]["contract"][0]["parameter"]["value"]["owner_address"]
+                sender = normalize_tron_address(owner)
+            except (KeyError, IndexError, TypeError, InvalidAddressError):
+                pass
+            if not info or "blockNumber" not in info:
+                return TxObservation(
+                    tx_hash,
+                    found=bool(tx),
+                    mined=False,
+                    success=None,
+                    failure_reason=None,
+                    sender=sender,
+                    nonce=None,
+                    block=None,
+                    canonical=False,
+                    confirmations=0,
+                    final=False,
+                    head_block=head.number,
+                    transfers=[],
+                    provider=ep.host,
+                    raw={},
+                )
+            number = int(info["blockNumber"])
+            header = await self._post(
+                ep, "/wallet/getblock", {"id_or_num": str(number), "detail": False}
+            )
+            block_id = header.get("blockID")
+            if not block_id:
+                raise ProviderError("block header unavailable")
+            solid_info = await self._post(
+                ep, "/walletsolidity/gettransactioninfobyid", {"value": tx_hash}
+            )
+            final = int(solid_info.get("blockNumber", -1)) == number
+            receipt = info.get("receipt") or {}
+            outcome = receipt.get("result")  # SUCCESS / REVERT / OUT_OF_ENERGY ... (contract calls)
+            failed = info.get("result") == "FAILED" or (
+                outcome is not None and outcome != "SUCCESS"
+            )
+            reason = None
+            if failed:
+                msg = info.get("resMessage", "")
+                try:
+                    msg = bytes.fromhex(msg).decode("utf-8", "replace")
+                except ValueError:
+                    pass
+                reason = f"{outcome or 'FAILED'}{': ' + msg if msg else ''}"[:300]
+            return TxObservation(
+                tx_hash,
+                found=True,
+                mined=True,
+                success=not failed,
+                failure_reason=reason,
+                sender=sender,
+                nonce=None,
+                block=BlockRef(number, block_id, int(info.get("blockTimeStamp", 0)) // 1000),
+                canonical=True,  # TRON reorgs are bounded by solidification; "final" is the guard
+                confirmations=max(0, head.number - number + 1),
+                final=final,
+                head_block=head.number,
+                transfers=[] if failed else self.decode_transfers(info.get("log") or []),
+                provider=ep.host,
+                raw={
+                    "blockNumber": number,
+                    "receipt": receipt,
+                    "fee": info.get("fee"),
+                    "result": info.get("result", "SUCCESS"),
+                },
+            )
+
+        return await self.pool.run(read)
+
+    async def nonce_used(self, address: str, nonce: int) -> bool:
+        return False  # TRON has no account nonces; transactions expire instead
+
+    async def estimate_transfer(
+        self, contract: str, sender: str, recipient: str, amount: int
+    ) -> FeeEstimate:
+        param = encode_transfer(tron_address_to_bytes20(recipient), amount)[8:]  # drop selector
+
+        async def read(ep: Endpoint) -> FeeEstimate:
+            sim = await self._post(
+                ep,
+                "/wallet/triggerconstantcontract",
+                {
+                    "owner_address": sender,
+                    "contract_address": contract,
+                    "function_selector": "transfer(address,uint256)",
+                    "parameter": param,
+                    "visible": True,
+                },
+            )
+            result = sim.get("result") or {}
+            if not result.get("result"):
+                msg = result.get("message", "")
+                try:
+                    msg = bytes.fromhex(msg).decode("utf-8", "replace")
+                except ValueError:
+                    pass
+                raise ChainCallError(f"transfer would fail: {msg or 'unknown'}"[:200])
+            energy = int(sim.get("energy_used", 0))
+            params = await self._post(ep, "/wallet/getchainparameters")
+            energy_fee = next(
+                (
+                    int(p.get("value", 0))
+                    for p in params.get("chainParameter", [])
+                    if p.get("key") == "getEnergyFee"
+                ),
+                420,
+            )
+            res = await self._post(
+                ep, "/wallet/getaccountresource", {"address": sender, "visible": True}
+            )
+            account = await self._post(
+                ep, "/wallet/getaccount", {"address": sender, "visible": True}
+            )
+            energy_left = max(0, int(res.get("EnergyLimit", 0)) - int(res.get("EnergyUsed", 0)))
+            bandwidth_left = max(
+                0, int(res.get("freeNetLimit", 0)) - int(res.get("freeNetUsed", 0))
+            ) + max(0, int(res.get("NetLimit", 0)) - int(res.get("NetUsed", 0)))
+            energy_burn = max(0, energy - energy_left) * energy_fee
+            bandwidth_burn = (
+                0
+                if bandwidth_left >= BANDWIDTH_PER_TRC20_TRANSFER
+                else BANDWIDTH_PER_TRC20_TRANSFER * SUN_PER_BANDWIDTH
+            )
+            fee = energy_burn + bandwidth_burn
+            balance = int(account.get("balance", 0))
+            return FeeEstimate(
+                native_symbol="",
+                fee_raw=fee,
+                native_decimals=6,
+                native_balance_raw=balance,
+                sufficient=balance >= fee,
+                details={
+                    "energy_required": energy,
+                    "energy_available": energy_left,
+                    "energy_price_sun": energy_fee,
+                    "bandwidth_available": bandwidth_left,
+                    "fee_limit_sun": max(energy * energy_fee * 12 // 10, 1_000_000),
+                },
+            )
+
+        return await self.pool.run(read)
 
     async def aclose(self) -> None:
         return None

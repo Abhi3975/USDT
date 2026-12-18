@@ -8,8 +8,9 @@ proof of payment.
 
 Stack: Python 3.12, FastAPI, SQLAlchemy 2 (async) + asyncpg, Alembic, PostgreSQL 16, Redis 7.
 
-> **Status: Phases 1–2 of 7 complete**: foundation, auth, wallet ownership, chain adapters,
-> real on-chain balances and the token registry workflow. Transaction verification comes next.
+> **Status: Phases 1–3 of 7 complete**: foundation, auth, wallet ownership, chain adapters,
+> real on-chain balances, the token registry workflow, and the transaction verification engine
+> (prepare / submit / verify, full status model, reorg handling). Chain listeners come next.
 > See [docs/architecture.md](docs/architecture.md).
 > Not for real funds until the whole build and an independent security review are complete.
 
@@ -33,7 +34,13 @@ Create the first administrator:
 uv run python -m app.cli create-admin admin@example.com
 ```
 
-Or run everything in containers: `docker compose --profile app up --build`.
+Run the verification worker (re-checks unsettled transactions until they settle):
+
+```bash
+uv run python -m app.workers.verification          # or --once for a single pass
+```
+
+Or run everything in containers: `docker compose --profile app up --build` (API + worker).
 
 ## Tests
 
@@ -46,8 +53,9 @@ uv run pytest
 uv run ruff check . && uv run ruff format --check .
 ```
 
-Live checks against the real Sepolia and Nile testnets (reads balances through the API and
-re-checks each one, at the same block, against a different RPC provider):
+Live checks against the real Sepolia and Nile testnets: balances read through the API are
+re-checked at the same block against a different RPC provider, and recent real USDT transfers
+are run through the verification engine and compared with the chain's own logs:
 
 ```bash
 RUN_LIVE=1 uv run pytest tests/test_live_testnets.py -s
@@ -71,6 +79,12 @@ RUN_LIVE=1 uv run pytest tests/test_live_testnets.py -s
 | GET | `/api/v1/networks`, `/api/v1/tokens` | Enabled networks / approved tokens |
 | GET | `/api/v1/balances/{network}/{address}` | On-chain balances of any address (`?token=`, `?commitment=latest\|final`, `?refresh=true`) |
 | GET | `/api/v1/wallets/{id}/balances` | On-chain balances of every address in your wallet |
+| POST | `/api/v1/transactions/prepare` | Validate a send (address, decimals, on-chain balance, fee) and get the unsigned call for the wallet to sign |
+| POST | `/api/v1/transactions/submit` | Record the hash the wallet broadcast; details are then read from the chain |
+| POST | `/api/v1/transactions/verify` | Re-check a recorded transaction now |
+| GET | `/api/v1/transactions` | Your transactions (`?network=`, `?status=`, paging) |
+| GET | `/api/v1/transactions/{id}` | One transaction with its events and status history |
+| GET | `/api/v1/transactions/hash/{hash}?network=` | Your record, or a live read-only chain lookup |
 | GET | `/api/v1/blockchain/health` | RPC reachability, head and final block per network |
 | GET | `/api/v1/admin/audit-logs`, `/admin/tokens`, `/admin/networks` | Admin only |
 | POST | `/api/v1/admin/tokens`, `/admin/tokens/{id}/verify\|enable\|disable` | Registry workflow (admin) |
@@ -78,6 +92,20 @@ RUN_LIVE=1 uv run pytest tests/test_live_testnets.py -s
 | GET | `/health/live`, `/health/ready` | Liveness / readiness |
 
 Errors always look like `{"error": {"code": "...", "message": "...", "details": ...}}`.
+
+## Sending USDT (non-custodial flow)
+
+1. App calls `POST /transactions/prepare`. The backend checks the recipient, the amount's decimal
+   places, the on-chain token balance and the network fee, and returns an **unsigned** contract
+   call plus an `intent_id`.
+2. The user reviews and signs it **in their own wallet**, which broadcasts it.
+3. App calls `POST /transactions/submit` with the hash and the `intent_id`.
+4. The backend reads the receipt and Transfer events from the chain. The transfer must match the
+   prepared intent exactly (token, sender, recipient, amount). Status then moves
+   `PENDING -> CONFIRMED -> FINALIZED` as the network's finality policy is met, or to
+   `FAILED` / `DROPPED` / `REPLACED`. Every change is kept in the status history.
+
+A hash, screenshot or client callback is never proof of payment; only the chain is.
 
 ## Making a token live (registry workflow)
 

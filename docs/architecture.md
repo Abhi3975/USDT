@@ -16,7 +16,7 @@ database is an indexed view of it.
      v
  Chain adapters (Phase 2): Ethereum · TRON · BNB Smart Chain (if approved)
      ^
- Workers (Phases 3-4): chain listeners · verification_worker · reconciliation_worker
+ Workers: verification_worker (Phase 3) · chain listeners · reconciliation_worker (Phase 4)
 ```
 
 ## Wallet ownership proof
@@ -86,6 +86,40 @@ Known limits: Nile has a single public provider (TronGrid). The defaults are fre
 endpoints; production needs paid endpoints via `RPC_URLS`. TRON endpoints are trusted by
 configuration (TRON has no chain id to check).
 
+## Transaction verification (Phase 3)
+
+`app/services/verification_service.py` re-derives a transaction's status from the chain every
+time. Nothing the client sends (sender, recipient, amount, token) is used as fact.
+
+Per check (spec §5):
+
+| Check | EVM | TRON |
+|---|---|---|
+| Right network | `eth_chainId` per endpoint | network-specific endpoints |
+| Hash exists | `eth_getTransactionByHash` / `eth_getTransactionReceipt` | `/wallet/gettransactionbyid` / `gettransactioninfobyid` |
+| Execution succeeded | receipt `status == 0x1` | `receipt.result == SUCCESS` (REVERT, OUT_OF_ENERGY... fail) |
+| Approved token | log address in the enabled registry | log address (41-prefixed) in the enabled registry |
+| Transfer decoded | topic `0xddf252ad…`, exactly 3 topics (ERC-721 skipped), `removed` logs skipped | same topic in `log[]`; index = position |
+| Sender / recipient / amount | from the decoded event; must match the prepared intent, or involve the submitting wallet | same |
+| Block recorded | number + hash; the block at that height must still have that hash | number + `blockID` |
+| Finality | `finalized` tag ≥ block (fallback: confirmations) | tx visible on `/walletsolidity` |
+| Duplicates | UNIQUE (network, hash) and (network, hash, log index); upserts | same |
+| Reorg | receipt gone or block hash changed → events marked removed, back to PENDING, re-mined events restored | bounded by solidification |
+| Replacement | nonce consumed by another tx → REPLACED | n/a (expiry → DROPPED) |
+
+Status model: `CREATED` (prepared, no hash) → `PENDING` → `CONFIRMED` → `FINALIZED` (terminal),
+or `FAILED`, `DROPPED`, `REPLACED`. Every transition writes an append-only
+`transaction_status_history` row, and user-facing transitions write a `notifications` row
+(delivery comes later). If no provider can be read, the status is left unchanged: it is never
+upgraded on missing data.
+
+`app/workers/verification.py` re-checks PENDING, CONFIRMED and not-yet-final FAILED transactions
+every `VERIFY_INTERVAL_SECONDS`. It claims rows with `FOR UPDATE SKIP LOCKED`, so several copies
+can run at once. It also expires prepared intents that were never submitted.
+
+Visibility: you see transactions you submitted and ones whose decoded events touch your
+wallets' addresses. Submitting someone else's hash doesn't reveal their record.
+
 ## Seeded registry
 
 | Network | Enabled | Finality policy |
@@ -106,8 +140,8 @@ explorers before an admin records the verification and enables it.
 |---|---|---|
 | 1 | Foundation: schema + migrations, auth, sessions, roles, audit, wallet ownership | **done** |
 | 2 | Token registry admin flow, chain adapters (primary + backup RPC), on-chain balances | **done** |
-| 3 | Verification engine: receipts, Transfer logs, finality, status model, prepare/submit/verify | next |
-| 4 | Listeners, reconciliation, reorg rollback, idempotent processing | |
+| 3 | Verification engine: receipts, Transfer logs, finality, status model, prepare/submit/verify | **done** |
+| 4 | Listeners, reconciliation, reorg rollback, idempotent processing | next |
 | 5 | Transaction history, blockchain health, admin status | |
 | 6 | Mobile integration guide and samples (WDK, Trust Wallet Core, WalletConnect, TronLink) | |
 | 7 | Acceptance tests on testnets, runbook | |
