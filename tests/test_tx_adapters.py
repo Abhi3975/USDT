@@ -249,3 +249,158 @@ async def test_tron_unknown_and_pending():
     assert not o.found and not o.mined
     o = await tron(TronTxNode(info=None)).observe_transaction(NILE_TX)
     assert o.found and not o.mined and o.sender == "TCChU6ScbXWfjnTLWj2NnQpWtSwKb1BcP7"
+
+
+# -- scanning (Phase 4) ---------------------------------------------------------------------------
+
+WATCH = "0xDaE72093a77F38C6B98A4dcc89115A06941896B8"
+OTHER = "0xe20534a32f9162488a90026F268a74fBE28d272D"
+
+
+class EvmLogNode:
+    """getLogs with a provider-style range cap (HTTP 400 + JSON-RPC error) and optional reorg."""
+
+    def __init__(self, logs, max_range=100, flip_end_hash_times=0):
+        self.logs, self.max_range = logs, max_range
+        self.flips = flip_end_hash_times
+        self.ranges = []
+        self.end_reads = 0
+
+    def handle(self, request):
+        body = json.loads(request.content)
+        m, p = body["method"], body["params"]
+        if m == "eth_chainId":
+            r = hex(11155111)
+        elif m == "eth_getBlockByNumber":
+            n = int(p[0], 16) if p[0].startswith("0x") else 5000
+            self.end_reads += 1
+            flip = self.flips > 0 and self.end_reads % 2 == 0
+            if flip:
+                self.flips -= 1
+            r = {"number": hex(n), "hash": "0x" + ("ee" if flip else "aa") * 32, "timestamp": "0x1"}
+        elif m == "eth_getLogs":
+            f = p[0]
+            a, b = int(f["fromBlock"], 16), int(f["toBlock"], 16)
+            if b - a + 1 > self.max_range:
+                return httpx.Response(
+                    400,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "error": {
+                            "code": 35,
+                            "message": f"ranges over {self.max_range} blocks are not supported",
+                        },
+                    },
+                )
+            self.ranges.append((a, b))
+            want = (
+                {x.lower() for x in (f["topics"][1] or f["topics"][2] or [])}
+                if len(f["topics"]) > 1
+                else None
+            )
+            r = []
+            for log in self.logs:
+                n = int(log["blockNumber"], 16)
+                if not a <= n <= b:
+                    continue
+                pos = 1 if f["topics"][1] else 2
+                if want is not None and log["topics"][pos].lower() not in want:
+                    continue
+                r.append(log)
+        else:
+            r = None
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": r})
+
+
+def mk(n, i, frm, to, amount, txh="0x" + "12" * 32, address=TOKEN):
+    return {
+        **erc20_log(i, frm, to, amount, address),
+        "blockNumber": hex(n),
+        "blockHash": "0x" + "bb" * 32,
+        "transactionHash": txh,
+    }
+
+
+async def test_evm_scan_learns_provider_range_and_filters():
+    logs = [
+        mk(4100, 0, OTHER, WATCH, 5),  # incoming
+        mk(4300, 1, WATCH, OTHER, 6, txh="0x" + "34" * 32),  # outgoing
+        mk(4300, 2, OTHER, OTHER, 7, txh="0x" + "56" * 32),  # not ours
+        mk(4400, 0, OTHER, WATCH, 8, txh="0x" + "78" * 32, address=OTHER),  # unapproved token
+    ]
+    node = EvmLogNode(logs, max_range=100)
+    adapter = evm(node)
+    res = await adapter.scan(4001, 4500, [TOKEN], {WATCH})
+    assert [(f.block_number, f.transfer.amount) for f in res.transfers] == [(4100, 5), (4300, 6)]
+    assert adapter.pool.endpoints[0].log_range == 100  # learned from the error message
+    assert all(b - a + 1 <= 100 for a, b in node.ranges)
+    assert res.end.number == 4500 and res.block_hashes[4100] == "0x" + "bb" * 32
+
+
+async def test_evm_scan_retries_when_end_block_changes():
+    node = EvmLogNode([mk(4100, 0, OTHER, WATCH, 5)], max_range=10_000, flip_end_hash_times=1)
+    res = await evm(node).scan(4001, 4500, [TOKEN], {WATCH})
+    assert len(res.transfers) == 1 and node.end_reads == 4  # one retry
+
+
+async def test_evm_scan_without_watched_addresses_skips_logs():
+    node = EvmLogNode([mk(4100, 0, OTHER, WATCH, 5)])
+    res = await evm(node).scan(4001, 4500, [TOKEN], set())
+    assert res.transfers == [] and node.ranges == []
+
+
+class TronChainNode(TronTxNode):
+    def __init__(self, hashes: dict[int, str], parents: dict[int, str], infos: dict[int, list]):
+        super().__init__()
+        self.hashes, self.parents, self.infos = hashes, parents, infos
+
+    def handle(self, request):
+        path = request.url.path
+        body = json.loads(request.content or b"{}")
+        if path == "/wallet/getblock":
+            n = int(body["id_or_num"])
+            return httpx.Response(
+                200,
+                json={
+                    "blockID": self.hashes[n],
+                    "block_header": {
+                        "raw_data": {
+                            "number": n,
+                            "parentHash": self.parents[n],
+                            "timestamp": 1797624000000,
+                        }
+                    },
+                },
+            )
+        if path == "/wallet/gettransactioninfobyblocknum":
+            return httpx.Response(200, json=self.infos.get(body["num"], []))
+        return super().handle(request)
+
+
+async def test_tron_scan_follows_parent_chain_and_stops_at_break():
+    hashes = {n: f"{n:064x}" for n in range(100, 106)}
+    parents = {n: f"{n - 1:064x}" for n in range(100, 106)}
+    parents[104] = "ff" * 32  # block 104 doesn't extend 103: reorg in progress
+    info = {**INFO, "blockNumber": 101}
+    node = TronChainNode(hashes, parents, {101: [info]})
+    res = await tron(node).scan(
+        100,
+        105,
+        ["TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf"],
+        {"TYiyKa9hSJRHfxSGC5sMEjK1yff5wq4bvC"},
+        expected_parent=f"{99:064x}",
+    )
+    assert res.end.number == 103 and sorted(res.block_hashes) == [100, 101, 102, 103]
+    [f] = res.transfers
+    assert f.block_number == 101 and f.tx_hash == NILE_TX and f.transfer.amount == 22_600_000
+
+    # The first block not extending the cursor -> nothing advances.
+    res = await tron(node).scan(
+        100,
+        102,
+        ["TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf"],
+        {"TYiyKa9hSJRHfxSGC5sMEjK1yff5wq4bvC"},
+        expected_parent="00" * 32,
+    )
+    assert res.end.number == 99 and res.transfers == []

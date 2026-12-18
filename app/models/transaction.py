@@ -71,12 +71,22 @@ class Transaction(UUIDPk, Timestamps, Base):
     expected_to_address: Mapped[str | None] = mapped_column(String(64))
     expected_amount_raw: Mapped[int | None] = mapped_column(UINT256)
     intent_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Optional Idempotency-Key from /prepare, and the response it produced (replayed on retry).
+    idempotency_key: Mapped[str | None] = mapped_column(String(128))
+    intent_payload: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    discovered_by: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="client", server_default="client"
+    )  # client / listener / replay
 
     network: Mapped[BlockchainNetwork] = relationship(lazy="joined")
     token: Mapped[TokenRegistry | None] = relationship(lazy="joined")
 
     __table_args__ = (
         UniqueConstraint("network_id", "tx_hash", name="uq_transactions_network_hash"),
+        UniqueConstraint(
+            "submitted_by_user_id", "idempotency_key", name="uq_transactions_idempotency"
+        ),
+        Index("ix_transactions_network_block", "network_id", "block_number"),
         Index("ix_transactions_status_checked", "status", "last_checked_at"),
         CheckConstraint("amount_raw IS NULL OR amount_raw >= 0", name="amount_non_negative"),
         CheckConstraint(
@@ -125,6 +135,7 @@ class TransactionEvent(UUIDPk, Base):
         ),
         Index("ix_transaction_events_to", "network_id", "to_address"),
         Index("ix_transaction_events_from", "network_id", "from_address"),
+        Index("ix_transaction_events_block", "network_id", "block_number"),
         CheckConstraint("amount_raw >= 0", name="amount_non_negative"),
     )
 

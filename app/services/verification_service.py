@@ -38,7 +38,7 @@ from app.models import (
     Wallet,
     WalletAddress,
 )
-from app.models.enums import ChainFamily, TxStatus, WalletStatus
+from app.models.enums import AddressVerification, ChainFamily, TxStatus, WalletStatus
 from app.services.balance_service import chain_error
 
 log = logging.getLogger(__name__)
@@ -83,16 +83,33 @@ async def approved_token_map(
     return {t.contract_address: t for t in rows}
 
 
-async def user_addresses(db: AsyncSession, user_id: uuid.UUID, network_id: uuid.UUID) -> set[str]:
-    rows = await db.scalars(
+def _owned_addresses_query():
+    """Addresses whose ownership was proven by signature, on wallets that are still active.
+
+    Only these count: registering someone else's address (unverified) must not reveal anything.
+    """
+    return (
         select(WalletAddress.address)
         .join(Wallet)
         .where(
-            Wallet.user_id == user_id,
             Wallet.status == WalletStatus.ACTIVE,
-            WalletAddress.network_id == network_id,
+            WalletAddress.verification_status == AddressVerification.VERIFIED,
         )
     )
+
+
+async def user_addresses(db: AsyncSession, user_id: uuid.UUID, network_id: uuid.UUID) -> set[str]:
+    rows = await db.scalars(
+        _owned_addresses_query().where(
+            Wallet.user_id == user_id, WalletAddress.network_id == network_id
+        )
+    )
+    return set(rows)
+
+
+async def watched_addresses(db: AsyncSession, network_id: uuid.UUID) -> set[str]:
+    """Every proven address on a network: what the listeners monitor."""
+    rows = await db.scalars(_owned_addresses_query().where(WalletAddress.network_id == network_id))
     return set(rows)
 
 
@@ -183,7 +200,7 @@ async def _upsert_events(
 
 
 def _select_primary(
-    tx: Transaction, approved: list[TransferLog], wallet_address: str | None
+    tx: Transaction, approved: list[TransferLog], wallet_address: str | None, watched: set[str]
 ) -> tuple[TransferLog | None, str]:
     if tx.expected_amount_raw is not None and tx.token is not None:
         for t in approved:
@@ -206,7 +223,9 @@ def _select_primary(
         if mine:
             return mine[0], ""
         return None, "no approved token transfer in this transaction involves the submitting wallet"
-    return approved[0], ""
+    # Found by a listener: describe it by the transfer that touches a monitored address.
+    ours = [t for t in approved if t.from_address in watched or t.to_address in watched]
+    return (ours or approved)[0], ""
 
 
 def _drop_after(network: BlockchainNetwork) -> timedelta:
@@ -333,7 +352,8 @@ async def verify(db: AsyncSession, tx: Transaction) -> Transaction:
 
     await _upsert_events(db, tx, approved, tokens, obs)
     wallet_addr = await wallet_address_on(db, tx.submitted_wallet_id, tx.network_id)
-    primary, why = _select_primary(tx, approved, wallet_addr)
+    watched = set() if wallet_addr else await watched_addresses(db, tx.network_id)
+    primary, why = _select_primary(tx, approved, wallet_addr, watched)
     if primary is None:
         fail(why)
         await db.commit()

@@ -1072,6 +1072,7 @@ dependencies = [
     { name = "alembic" },
     { name = "argon2-cffi" },
     { name = "asyncpg" },
+    { name = "certifi" },
     { name = "email-validator" },
     { name = "eth-account" },
     { name = "eth-keys" },
@@ -1084,6 +1085,7 @@ dependencies = [
     { name = "redis" },
     { name = "sqlalchemy", extra = ["asyncio"] },
     { name = "uvicorn", extra = ["standard"] },
+    { name = "websockets" },
 ]
 
 [package.dev-dependencies]
@@ -1099,6 +1101,7 @@ requires-dist = [
     { name = "alembic", specifier = ">=1.13" },
     { name = "argon2-cffi", specifier = ">=23.1" },
     { name = "asyncpg", specifier = ">=0.29" },
+    { name = "certifi", specifier = ">=2026.11.20" },
     { name = "email-validator", specifier = ">=2.1" },
     { name = "eth-account", specifier = ">=0.13" },
     { name = "eth-keys", specifier = ">=0.5" },
@@ -1111,6 +1114,7 @@ requires-dist = [
     { name = "redis", specifier = ">=5.0" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.30" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30" },
+    { name = "websockets", specifier = ">=17.4" },
 ]
 
 [package.metadata.requires-dev]

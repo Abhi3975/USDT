@@ -4,6 +4,7 @@ Every read is pinned to an explicit block number, so the reported block is exact
 the balance came from.
 """
 
+import re
 from typing import Any
 
 from app.chains.abi import (
@@ -31,13 +32,25 @@ from app.chains.types import (
     BlockRef,
     Commitment,
     FeeEstimate,
+    FoundTransfer,
     ProviderHealth,
+    ScanResult,
     TokenBalanceRead,
     TokenMetadata,
     TransferLog,
     TxObservation,
 )
+from app.core.config import get_settings
 from app.models.enums import FinalityMode
+
+# Provider messages that mean "query too wide" rather than "provider broken".
+_RANGE_REFUSAL = re.compile(
+    r"block range|range|too many|more than|exceed|span|limit|10000 results", re.IGNORECASE
+)
+_RANGE_HINT = re.compile(r"(\d+)\s*blocks", re.IGNORECASE)
+TOPIC_OR_CHUNK = 100  # addresses per topic OR-list
+ALL_LOGS_THRESHOLD = 300  # above this many watched addresses, fetch all token logs and filter
+SCAN_ATTEMPTS = 3
 
 _REVERT_HINTS = ("revert", "invalid opcode", "out of gas")
 
@@ -318,6 +331,115 @@ class EvmAdapter:
                 sufficient=balance >= fee,
                 details={"gas_estimate": gas, "gas_limit": gas_limit, "gas_price_wei": gas_price},
             )
+
+        return await self.pool.run(read)
+
+    # -- scanning (listeners) ------------------------------------------------------------------
+
+    async def head(self) -> BlockRef:
+        async def read(ep: Endpoint) -> BlockRef:
+            await self._ensure_identity(ep)
+            return await self._block(ep, "latest")
+
+        return await self.pool.run(read)
+
+    async def block_hash_at(self, number: int) -> str | None:
+        async def read(ep: Endpoint) -> str | None:
+            await self._ensure_identity(ep)
+            block = await self._rpc(ep, "eth_getBlockByNumber", [hex(number), False])
+            return block["hash"] if block else None
+
+        return await self.pool.run(read)
+
+    async def _get_logs(
+        self, ep: Endpoint, start: int, end: int, contracts: list[str], topics: list
+    ) -> list[dict]:
+        span = ep.log_range or get_settings().evm_log_range
+        out: list[dict] = []
+        cur = start
+        while cur <= end:
+            stop = min(end, cur + span - 1)
+            try:
+                logs = await self._rpc(
+                    ep,
+                    "eth_getLogs",
+                    [
+                        {
+                            "address": contracts,
+                            "fromBlock": hex(cur),
+                            "toBlock": hex(stop),
+                            "topics": topics,
+                        }
+                    ],
+                )
+            except ProviderError as exc:
+                msg = str(exc)
+                if span > 1 and _RANGE_REFUSAL.search(msg) and "rate" not in msg.lower():
+                    hint = _RANGE_HINT.search(msg)
+                    span = min(span // 2, int(hint.group(1))) if hint else span // 2
+                    span = max(span, 1)
+                    ep.log_range = span
+                    continue
+                raise
+            if not isinstance(logs, list):
+                raise ProviderError("eth_getLogs returned no list")
+            out.extend(logs)
+            cur = stop + 1
+        return out
+
+    async def scan(
+        self,
+        from_block: int,
+        to_block: int,
+        contracts: list[str],
+        watched: set[str],
+        expected_parent: str | None = None,
+    ) -> ScanResult:
+        """Approved-token Transfer logs touching `watched` in [from_block, to_block].
+
+        The end block's hash is read before and after the log queries: if it changed, the range
+        was reorganised mid-scan and the read is retried, so a result always describes one chain.
+        """
+        contract_set = set(contracts)
+
+        async def read(ep: Endpoint) -> ScanResult:
+            await self._ensure_identity(ep)
+            for _ in range(SCAN_ATTEMPTS):
+                end_before = await self._block(ep, hex(to_block))
+                raw: list[dict] = []
+                if contracts and watched:
+                    padded = sorted("0x" + "0" * 24 + a[2:].lower() for a in watched)
+                    if len(padded) > ALL_LOGS_THRESHOLD:
+                        topic_sets: list[list] = [[TRANSFER_TOPIC]]
+                    else:
+                        topic_sets = []
+                        for i in range(0, len(padded), TOPIC_OR_CHUNK):
+                            chunk = padded[i : i + TOPIC_OR_CHUNK]
+                            topic_sets += [[TRANSFER_TOPIC, chunk], [TRANSFER_TOPIC, None, chunk]]
+                    for topics in topic_sets:
+                        raw += await self._get_logs(ep, from_block, to_block, contracts, topics)
+                end_after = await self._block(ep, hex(to_block))
+                if end_after.hash == end_before.hash:
+                    break
+            else:
+                raise ProviderError("chain kept reorganising during the scan")
+
+            seen: set[tuple[str, int]] = set()
+            found: list[FoundTransfer] = []
+            hashes = {to_block: end_after.hash}
+            for log in raw:
+                for t in self.decode_transfers([log]):
+                    key = (log["transactionHash"].lower(), t.log_index)
+                    if key in seen or t.contract not in contract_set:
+                        continue
+                    if t.from_address not in watched and t.to_address not in watched:
+                        continue
+                    seen.add(key)
+                    number = int(log["blockNumber"], 16)
+                    hashes[number] = log["blockHash"]
+                    found.append(FoundTransfer(key[0], number, log["blockHash"], t))
+            found.sort(key=lambda f: (f.block_number, f.transfer.log_index))
+            return ScanResult(end=end_after, transfers=found, block_hashes=hashes, provider=ep.host)
 
         return await self.pool.run(read)
 

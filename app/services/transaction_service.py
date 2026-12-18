@@ -90,9 +90,35 @@ def _token_ref(token) -> TokenRef:
     )
 
 
+async def _by_idempotency_key(db: AsyncSession, user_id: uuid.UUID, key: str) -> Transaction | None:
+    return await db.scalar(
+        select(Transaction).where(
+            Transaction.submitted_by_user_id == user_id, Transaction.idempotency_key == key
+        )
+    )
+
+
+def _replay_prepare(earlier: Transaction, request_fp: dict) -> PrepareOut:
+    payload = earlier.intent_payload or {}
+    if payload.get("request") != request_fp:
+        raise AppError(
+            "idempotency_key_reused", "This Idempotency-Key was used for a different request", 422
+        )
+    return PrepareOut.model_validate(payload["response"])
+
+
 async def prepare(
-    db: AsyncSession, user_id: uuid.UUID, data: PrepareRequest, ctx: RequestContext
+    db: AsyncSession,
+    user_id: uuid.UUID,
+    data: PrepareRequest,
+    ctx: RequestContext,
+    idempotency_key: str | None = None,
 ) -> PrepareOut:
+    request_fp = data.model_dump(mode="json")
+    if idempotency_key:
+        earlier = await _by_idempotency_key(db, user_id, idempotency_key)
+        if earlier is not None:
+            return _replay_prepare(earlier, request_fp)
     network = await get_network(db, data.network)
     wallet, sender = await _verified_sender(db, user_id, data.wallet_id, network)
     [token] = await balance_service.approved_tokens(db, network, data.token_contract)
@@ -173,6 +199,7 @@ async def prepare(
         expected_to_address=recipient,
         expected_amount_raw=amount,
         intent_expires_at=expires,
+        idempotency_key=idempotency_key,
     )
     db.add(tx)
     await db.flush()
@@ -196,8 +223,7 @@ async def prepare(
         to=recipient,
         amount_raw=str(amount),
     )
-    await db.commit()
-    return PrepareOut(
+    out = PrepareOut(
         intent_id=tx.id,
         expires_at=expires,
         network=network.key,
@@ -220,6 +246,16 @@ async def prepare(
         unsigned_transaction=unsigned,
         warnings=warnings,
     )
+    tx.intent_payload = {"request": request_fp, "response": out.model_dump(mode="json")}
+    try:
+        await db.commit()
+    except IntegrityError:  # the same key raced in on a parallel request
+        await db.rollback()
+        earlier = await _by_idempotency_key(db, user_id, idempotency_key or "")
+        if earlier is None:
+            raise
+        return _replay_prepare(earlier, request_fp)
+    return out
 
 
 async def submit(
@@ -334,7 +370,11 @@ def _visible_clause(user_id: uuid.UUID):
     mine = (
         select(WalletAddress.network_id, WalletAddress.address)
         .join(Wallet)
-        .where(Wallet.user_id == user_id, Wallet.status == WalletStatus.ACTIVE)
+        .where(
+            Wallet.user_id == user_id,
+            Wallet.status == WalletStatus.ACTIVE,
+            WalletAddress.verification_status == AddressVerification.VERIFIED,
+        )
     )
     touches_me = exists().where(
         TransactionEvent.transaction_id == Transaction.id,

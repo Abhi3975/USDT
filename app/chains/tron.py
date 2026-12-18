@@ -9,6 +9,7 @@ call, and the result is accepted only if both are the same block. Blocks come ev
 and a call takes a fraction of that, so retries are rare.
 """
 
+import asyncio
 from typing import Any
 
 from app.chains.abi import (
@@ -31,7 +32,9 @@ from app.chains.types import (
     BlockRef,
     Commitment,
     FeeEstimate,
+    FoundTransfer,
     ProviderHealth,
+    ScanResult,
     TokenBalanceRead,
     TokenMetadata,
     TransferLog,
@@ -57,6 +60,12 @@ class TronAdapter:
         if not isinstance(data, dict):
             raise ProviderError("malformed response")
         if "Error" in data:
+            raise ProviderError(str(data["Error"])[:200])
+        return data
+
+    async def _post_any(self, ep: Endpoint, path: str, body: dict[str, Any]) -> Any:
+        data = await self.pool.post_json(ep, ep.url.rstrip("/") + path, body)
+        if isinstance(data, dict) and "Error" in data:
             raise ProviderError(str(data["Error"])[:200])
         return data
 
@@ -343,6 +352,85 @@ class TronAdapter:
                     "fee_limit_sun": max(energy * energy_fee * 12 // 10, 1_000_000),
                 },
             )
+
+        return await self.pool.run(read)
+
+    # -- scanning (listeners) ------------------------------------------------------------------
+
+    async def head(self) -> BlockRef:
+        return await self.pool.run(lambda ep: self._now_block(ep, solid=False))
+
+    async def block_hash_at(self, number: int) -> str | None:
+        async def read(ep: Endpoint) -> str | None:
+            header = await self._post(
+                ep, "/wallet/getblock", {"id_or_num": str(number), "detail": False}
+            )
+            return header.get("blockID")
+
+        return await self.pool.run(read)
+
+    async def scan(
+        self,
+        from_block: int,
+        to_block: int,
+        contracts: list[str],
+        watched: set[str],
+        expected_parent: str | None = None,
+    ) -> ScanResult:
+        """Walk blocks one by one: header + every receipt (`gettransactioninfobyblocknum`).
+
+        Each block's parentHash must equal the previous block's id (the first one must equal
+        `expected_parent`, the cursor's hash). The scan stops at the first break, so the result
+        never spans a reorganisation; the listener then sees the cursor mismatch and rolls back.
+        """
+        contract_set = set(contracts)
+
+        async def read(ep: Endpoint) -> ScanResult:
+            sem = asyncio.Semaphore(4)
+
+            async def fetch(n: int) -> tuple[dict, list]:
+                async with sem:
+                    header = await self._post(
+                        ep, "/wallet/getblock", {"id_or_num": str(n), "detail": False}
+                    )
+                    infos: Any = []
+                    if contract_set and watched:
+                        infos = await self._post_any(
+                            ep, "/wallet/gettransactioninfobyblocknum", {"num": n}
+                        )
+                    return header, infos if isinstance(infos, list) else []
+
+            fetched = await asyncio.gather(*(fetch(n) for n in range(from_block, to_block + 1)))
+            parent = expected_parent
+            end: BlockRef | None = None
+            hashes: dict[int, str] = {}
+            found: list[FoundTransfer] = []
+            for n, (header, infos) in zip(range(from_block, to_block + 1), fetched, strict=True):
+                try:
+                    raw = header["block_header"]["raw_data"]
+                    block_id, parent_hash = header["blockID"], raw["parentHash"]
+                    if int(raw.get("number", -1)) != n:
+                        raise ProviderError(f"asked for block {n}, got {raw.get('number')}")
+                    ts = int(raw["timestamp"]) // 1000
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise ProviderError(f"block {n} not available") from exc
+                if parent is not None and parent_hash != parent:
+                    break  # the chain changed under us; stop before the break
+                parent = block_id
+                hashes[n] = block_id
+                end = BlockRef(n, block_id, ts)
+                for info in infos:
+                    if int(info.get("blockNumber", n)) != n:
+                        raise ProviderError("receipt from another block")
+                    for t in self.decode_transfers(info.get("log") or []):
+                        if t.contract not in contract_set:
+                            continue
+                        if t.from_address not in watched and t.to_address not in watched:
+                            continue
+                        found.append(FoundTransfer(info["id"].lower(), n, block_id, t))
+            if end is None:  # the very first block doesn't extend the cursor: reorg at the cursor
+                end = BlockRef(from_block - 1, expected_parent or "", 0)
+            return ScanResult(end=end, transfers=found, block_hashes=hashes, provider=ep.host)
 
         return await self.pool.run(read)
 

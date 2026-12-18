@@ -16,7 +16,7 @@ database is an indexed view of it.
      v
  Chain adapters (Phase 2): Ethereum · TRON · BNB Smart Chain (if approved)
      ^
- Workers: verification_worker (Phase 3) · chain listeners · reconciliation_worker (Phase 4)
+ Workers: listener (per network) · verification_worker · reconciliation_worker
 ```
 
 ## Wallet ownership proof
@@ -120,6 +120,49 @@ can run at once. It also expires prepared intents that were never submitted.
 Visibility: you see transactions you submitted and ones whose decoded events touch your
 wallets' addresses. Submitting someone else's hash doesn't reveal their record.
 
+## Listeners, reorgs and reconciliation (Phase 4)
+
+`app/services/indexer_service.py`, run by `app/workers/listener.py`, one loop per enabled
+network. Listeners only **find candidates**; every one goes through the verification engine.
+
+| | EVM (Ethereum, BSC) | TRON |
+|---|---|---|
+| What is scanned | `eth_getLogs`: approved contracts, Transfer topic, watched addresses as `from` or `to` (above 300 addresses: all token logs, filtered locally) | every block: `getblock` header + `gettransactioninfobyblocknum` (works on any java-tron node) |
+| Range per query | starts at `EVM_LOG_RANGE`, shrinks per provider when refused (learned from messages like "ranges over 100 blocks") | `TRON_BLOCKS_PER_PASS` blocks, 4 requests in flight |
+| Consistency | end block hash read before and after the log queries; retried if it changed | each block's `parentHash` must equal the previous block id |
+| Early wake-up | WebSocket `newHeads` (optional; never trusted as data) | polling (java-tron has no standard WebSocket) |
+
+Watched addresses are only those whose ownership was **proven by signature** on active
+wallets. Registering someone else's address reveals nothing.
+
+Each pass, in one database transaction: lock the cursor row (`FOR UPDATE SKIP LOCKED`: any
+number of listener processes, one active per network), check the cursor block's hash, scan,
+record a `PENDING` row per new hash (`ON CONFLICT DO NOTHING` on network + hash), store block
+hashes, advance the cursor. A provider outage leaves the cursor untouched; the next pass resumes
+from it, so nothing is skipped and nothing is invented.
+
+**Reorg rollback**: if the block at the cursor no longer has the stored hash, the listener walks
+back through stored hashes (`indexer_blocks`, last 256) to the newest one the chain still agrees
+with. Above it, events get `removed_at`, transactions go back to `PENDING` (history row, block
+cleared, re-verified first), stored hashes are dropped and the cursor moves back. The next pass
+replays the range on the new chain. A `FINALIZED` transaction is never rewritten: a reorg below
+finality is recorded as `indexer.finality_violation` for a human.
+
+**Replay**: `indexer_service.replay()` re-scans any range (optionally one address) without moving
+the cursor, idempotently. Used by reconciliation and `POST /admin/indexers/{network}/replay`.
+
+**Reconciliation** (`app/workers/reconciliation.py`, every `RECONCILE_INTERVAL_SECONDS`): for each
+proven address and approved token, the change in **final** on-chain balance since the last
+snapshot must equal incoming minus outgoing indexed events in the same block window. If not,
+that window is replayed for the address and compared again. A difference that survives becomes
+a `reconciliation_findings` row (for example a token issuer's blacklist burn, which moves a
+balance without a Transfer event). Windows larger than the replay cap are flagged rather than
+scanned. Reconciliation waits while the listener is behind the final block.
+
+**Idempotency**: events are unique on network + hash + log index and transactions on network +
+hash; `POST /transactions/prepare` takes an `Idempotency-Key` header (same key + same body
+returns the original intent; a different body is rejected).
+
 ## Seeded registry
 
 | Network | Enabled | Finality policy |
@@ -141,7 +184,7 @@ explorers before an admin records the verification and enables it.
 | 1 | Foundation: schema + migrations, auth, sessions, roles, audit, wallet ownership | **done** |
 | 2 | Token registry admin flow, chain adapters (primary + backup RPC), on-chain balances | **done** |
 | 3 | Verification engine: receipts, Transfer logs, finality, status model, prepare/submit/verify | **done** |
-| 4 | Listeners, reconciliation, reorg rollback, idempotent processing | next |
-| 5 | Transaction history, blockchain health, admin status | |
+| 4 | Listeners, reconciliation, reorg rollback, idempotent processing | **done** |
+| 5 | Transaction history, blockchain health, admin status | next |
 | 6 | Mobile integration guide and samples (WDK, Trust Wallet Core, WalletConnect, TronLink) | |
 | 7 | Acceptance tests on testnets, runbook | |

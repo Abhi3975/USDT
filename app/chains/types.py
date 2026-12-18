@@ -62,6 +62,19 @@ class ChainAdapter(Protocol):
         self, contract: str, sender: str, recipient: str, amount: int
     ) -> "FeeEstimate": ...
 
+    async def head(self) -> BlockRef: ...
+
+    async def block_hash_at(self, number: int) -> str | None: ...
+
+    async def scan(
+        self,
+        from_block: int,
+        to_block: int,
+        contracts: list[str],
+        watched: set[str],
+        expected_parent: str | None = None,
+    ) -> "ScanResult": ...
+
     async def aclose(self) -> None: ...
 
 
@@ -106,3 +119,23 @@ class FeeEstimate:
     native_balance_raw: int
     sufficient: bool
     details: dict  # gas limit and price, or energy and bandwidth
+
+
+@dataclass(frozen=True)
+class FoundTransfer:
+    """A Transfer event found by a scan, with the block it was seen in."""
+
+    tx_hash: str
+    block_number: int
+    block_hash: str
+    transfer: TransferLog
+
+
+@dataclass
+class ScanResult:
+    """What a block-range scan saw. `end` is the last block covered (the new cursor)."""
+
+    end: BlockRef
+    transfers: list[FoundTransfer]
+    block_hashes: dict[int, str]  # heights whose hash the scan observed (for reorg checks)
+    provider: str

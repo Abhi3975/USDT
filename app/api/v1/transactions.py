@@ -1,7 +1,7 @@
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Query, status
+from fastapi import APIRouter, Header, Query, status
 
 from app.api.deps import DB, Auth, Ctx, Paging
 from app.core.config import get_settings
@@ -24,11 +24,23 @@ router = APIRouter(prefix="/transactions", tags=["transactions"])
 
 
 @router.post("/prepare", response_model=PrepareOut, status_code=status.HTTP_201_CREATED)
-async def prepare(data: PrepareRequest, current: Auth, db: DB, ctx: Ctx):
+async def prepare(
+    data: PrepareRequest,
+    current: Auth,
+    db: DB,
+    ctx: Ctx,
+    idempotency_key: Annotated[
+        str | None,
+        Header(alias="Idempotency-Key", min_length=8, max_length=128, pattern=r"^[!-~]+$"),
+    ] = None,
+):
     """Validate a send (address, amount precision, on-chain balance, fee) and return the unsigned
-    contract call for the user's wallet. Nothing is signed or broadcast here."""
+    contract call for the user's wallet. Nothing is signed or broadcast here.
+
+    Send an `Idempotency-Key` header to make retries safe: the same key and body return the
+    original intent; the same key with a different body is rejected."""
     await enforce(f"tx:user:{current.id}", get_settings().rate_limit_tx_per_window)
-    return await transaction_service.prepare(db, current.id, data, ctx)
+    return await transaction_service.prepare(db, current.id, data, ctx, idempotency_key)
 
 
 @router.post("/submit", response_model=TransactionOut)

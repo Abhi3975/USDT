@@ -6,7 +6,9 @@ from app.chains.rpc import ChainCallError, ChainUnavailableError
 from app.chains.types import (
     BlockRef,
     FeeEstimate,
+    FoundTransfer,
     ProviderHealth,
+    ScanResult,
     TokenBalanceRead,
     TokenMetadata,
     TransferLog,
@@ -49,6 +51,41 @@ class FakeChain:
     fee: int = 2_000_000
     native: dict[str, int] = field(default_factory=dict)
     reject_transfer: str | None = None
+    # Block-level model for listeners: canonical hash per height, transfers per block.
+    fork: dict[int, str] = field(default_factory=dict)  # height -> hash override after a reorg
+    block_transfers: dict[int, list[FoundTransfer]] = field(default_factory=dict)
+    scans: list[tuple[int, int]] = field(default_factory=list)
+
+    def hash(self, n: int) -> str:
+        return self.fork.get(n, "0x" + format(n, "064x"))
+
+    def add_transfer(self, block, tx_hash, contract, frm, to, amount, index=0, final=False):
+        """Put a Transfer in a block and make the tx observable by the verification engine."""
+        t = transfer(contract, frm, to, amount, index)
+        self.block_transfers.setdefault(block, []).append(
+            FoundTransfer(tx_hash, block, self.hash(block), t)
+        )
+        tx = self.txs.get(tx_hash)
+        if tx is None or not tx.mined or tx.block_number != block:
+            self.txs[tx_hash] = FakeTx(
+                sender=frm,
+                transfers=[t],
+                block_number=block,
+                block_hash=self.hash(block),
+                final=final,
+            )
+        else:
+            tx.transfers.append(t)
+        return t
+
+    def reorg(self, from_block: int, tag: str = "f1") -> None:
+        """Replace every block from `from_block` up with new hashes. Their transfers vanish."""
+        for n in range(from_block, self.head + 50):
+            self.fork[n] = "0x" + tag * 2 + format(n, "060x")
+        for n in [b for b in self.block_transfers if b >= from_block]:
+            for f in self.block_transfers.pop(n):
+                if f.tx_hash in self.txs:
+                    self.txs[f.tx_hash].mined = False
 
     def adapter(self, network):
         return FakeAdapter(self, network.key)
@@ -168,6 +205,33 @@ class FakeAdapter:
             bal,
             bal >= self.chain.fee,
             {"gas_limit": 60000, "gas_price_wei": 33, "fee_limit_sun": 30_000_000},
+        )
+
+    async def head(self):
+        self._check()
+        return BlockRef(self.chain.head, self.chain.hash(self.chain.head), 1_766_000_000)
+
+    async def block_hash_at(self, number):
+        self._check()
+        return self.chain.hash(number) if number <= self.chain.head else None
+
+    async def scan(self, from_block, to_block, contracts, watched, expected_parent=None):
+        self._check()
+        c = self.chain
+        c.scans.append((from_block, to_block))
+        if expected_parent is not None and c.hash(from_block - 1) != expected_parent:
+            return ScanResult(BlockRef(from_block - 1, expected_parent, 0), [], {}, "fake-rpc.test")
+        found, hashes = [], {to_block: c.hash(to_block)}
+        for n in range(from_block, to_block + 1):
+            for f in c.block_transfers.get(n, []):
+                t = f.transfer
+                if t.contract in contracts and (
+                    t.from_address in watched or t.to_address in watched
+                ):
+                    found.append(f)
+                    hashes[n] = c.hash(n)
+        return ScanResult(
+            BlockRef(to_block, c.hash(to_block), 1_766_000_000), found, hashes, "fake-rpc.test"
         )
 
     async def aclose(self):

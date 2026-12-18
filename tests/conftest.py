@@ -37,7 +37,8 @@ get_settings.cache_clear()
 # sets token_registry.verified_by to NULL.
 _TRUNCATE = (
     "TRUNCATE audit_logs, notifications, transaction_status_history, transaction_events, "
-    "transactions, wallet_challenges, wallet_addresses, wallets, user_sessions, device_sessions, "
+    "transactions, indexer_blocks, balance_snapshots, reconciliation_findings, "
+    "wallet_challenges, wallet_addresses, wallets, user_sessions, device_sessions, "
     "indexer_cursors"
 )
 
@@ -55,9 +56,14 @@ def _alembic(*args: str) -> None:
 async def database():
     # Clear rows a crashed earlier run may have left, so the downgrade can't trip over them.
     async with get_sessionmaker()() as db:
-        exists = await db.scalar(text("SELECT to_regclass('public.transactions') IS NOT NULL"))
-        if exists:
-            await db.execute(text(_TRUNCATE))
+        wanted = [t.strip() for t in _TRUNCATE.removeprefix("TRUNCATE").split(",")]
+        present = [
+            t
+            for t in wanted
+            if await db.scalar(text(f"SELECT to_regclass('public.{t}') IS NOT NULL"))
+        ]
+        if present:
+            await db.execute(text("TRUNCATE " + ", ".join(present)))
             await db.commit()
     await dispose_engine()
     _alembic("downgrade", "base")

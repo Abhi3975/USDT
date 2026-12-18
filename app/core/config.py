@@ -54,6 +54,20 @@ class Settings(BaseSettings):
     verify_interval_seconds: int = Field(default=10, ge=1)  # worker re-check spacing per tx
     rate_limit_tx_per_window: int = 30
 
+    # Chain listeners and reconciliation.
+    listener_poll_seconds: float = Field(default=5.0, gt=0)
+    listener_start_lookback_blocks: int = Field(default=50, ge=0)  # where a new cursor starts
+    evm_log_range: int = Field(default=1000, ge=1)  # first try; shrinks per provider on refusal
+    evm_blocks_per_pass: int = Field(default=2000, ge=1)
+    tron_blocks_per_pass: int = Field(default=20, ge=1)
+    indexer_keep_blocks: int = Field(default=256, ge=16)  # recent hashes kept for reorg checks
+    max_reorg_depth: int = Field(default=128, ge=1)
+    reconcile_interval_seconds: int = Field(default=300, ge=10)
+    reconcile_max_replay_blocks_evm: int = Field(default=5000, ge=1)
+    reconcile_max_replay_blocks_tron: int = Field(default=600, ge=1)
+    # Optional WebSocket endpoints (EVM newHeads) used only to wake the listener early.
+    ws_urls: dict[str, str] = Field(default_factory=dict)
+
     # Only enable behind a proxy you control, otherwise clients can spoof their IP.
     trust_proxy_headers: bool = False
     cors_origins: list[str] = []
@@ -86,6 +100,20 @@ DEFAULT_RPC_URLS: dict[str, list[str]] = {
 def rpc_urls_for(network_key: str) -> list[str]:
     configured = get_settings().rpc_urls.get(network_key)
     return list(configured) if configured else list(DEFAULT_RPC_URLS.get(network_key, []))
+
+
+DEFAULT_WS_URLS: dict[str, str] = {
+    "ethereum": "wss://ethereum-rpc.publicnode.com",
+    "ethereum-sepolia": "wss://ethereum-sepolia-rpc.publicnode.com",
+    "bsc": "wss://bsc-rpc.publicnode.com",
+    "bsc-testnet": "wss://bsc-testnet-rpc.publicnode.com",
+}
+
+
+def ws_url_for(settings: "Settings", key: str) -> str | None:
+    if key in settings.ws_urls:
+        return settings.ws_urls[key] or None  # empty string disables
+    return DEFAULT_WS_URLS.get(key)
 
 
 @lru_cache

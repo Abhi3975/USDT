@@ -253,3 +253,111 @@ async def test_live_unknown_hash_is_not_found(client, db):
         params={"network": "ethereum-sepolia"},
     )
     assert r.status_code == 200 and r.json()["found"] is False
+
+
+# -- Phase 4: listeners and reconciliation against real chains ------------------------------------
+
+
+async def _watch(db, client, network_key: str, address: str):
+    """Mark a real holder's address as proven for a test user (tests can't sign for it)."""
+    import uuid
+
+    from sqlalchemy import select
+
+    from app.core.security import utcnow
+    from app.models import BlockchainNetwork, User, Wallet, WalletAddress
+    from app.models.enums import AddressVerification, WalletStatus, WalletType
+
+    t = await signup(client)
+    user = await db.scalar(select(User).where(User.email == t["email"]))
+    net = await db.scalar(select(BlockchainNetwork).where(BlockchainNetwork.key == network_key))
+    w = Wallet(
+        id=uuid.uuid4(),
+        user_id=user.id,
+        wallet_type=WalletType.CONNECTED,
+        status=WalletStatus.ACTIVE,
+        addresses=[],
+    )
+    db.add(w)
+    db.add(
+        WalletAddress(
+            wallet_id=w.id,
+            network_id=net.id,
+            address=address,
+            verification_status=AddressVerification.VERIFIED,
+            verification_method="live-test-fixture",
+            verified_at=utcnow(),
+        )
+    )
+    await db.commit()
+    return t, net
+
+
+async def _start_cursor(db, net, block: int):
+    from app.chains.registry import get_adapter
+    from app.models import IndexerCursor
+
+    db.add(
+        IndexerCursor(
+            network_id=net.id,
+            indexer_name="listener",
+            last_block_number=block,
+            last_block_hash=await get_adapter(net).block_hash_at(block),
+        )
+    )
+    await db.commit()
+
+
+async def test_live_listener_finds_real_sepolia_transfer(client, db):
+    from app.chains.addresses import normalize_evm_address
+    from app.services import indexer_service, reconciliation_service
+    from tests.conftest import enable_token
+
+    await enable_token(db, SEP_USDT)
+    log = await recent_sepolia_transfer()
+    block = int(log["blockNumber"], 16)
+    recipient = normalize_evm_address("0x" + log["topics"][2][-40:])
+    t, net = await _watch(db, client, "ethereum-sepolia", recipient)
+    await _start_cursor(db, net, block - 5)
+
+    for _ in range(10):
+        r = await indexer_service.run_pass("ethereum-sepolia")
+        assert r.action in ("scanned", "idle"), r
+        if r.lag == 0:
+            break
+    print(f"\nsepolia listener scanned to {r.to_block}, head {r.head}, provider-adapted")
+    items = (
+        await client.get("/api/v1/transactions", headers=t["headers"], params={"limit": 100})
+    ).json()["items"]
+    mine = [i for i in items if i["tx_hash"] == log["transactionHash"].lower()]
+    assert mine and mine[0]["status"] in ("CONFIRMED", "FINALIZED")
+    assert mine[0]["direction"] in ("incoming", "self")
+    print(f"found {len(items)} transfer(s) for {recipient}; target -> {mine[0]['status']}")
+
+    first = await reconciliation_service.run_once()
+    assert {o.result for o in first} == {"baseline"}
+    second = await reconciliation_service.run_once()
+    assert all(o.result in ("ok", "no_new_blocks", "indexer_behind") for o in second), second
+    print("reconciliation:", [(o.result, o.to_block) for o in first + second])
+
+
+async def test_live_listener_finds_real_nile_transfer(client, db):
+    from app.chains.addresses import tron_address_from_bytes20
+    from app.services import indexer_service
+    from tests.conftest import enable_token
+
+    await enable_token(db, NILE_USDT)
+    ev = await recent_nile_transfer()
+    block = ev["block_number"]
+    recipient = tron_address_from_bytes20(bytes.fromhex(ev["result"]["to"][-40:]))
+    t, net = await _watch(db, client, "tron-nile", recipient)
+    await _start_cursor(db, net, block - 3)
+    for _ in range(5):
+        r = await indexer_service.run_pass("tron-nile")
+        assert r.action in ("scanned", "idle"), r
+        if r.to_block and r.to_block >= block:
+            break
+    items = (await client.get("/api/v1/transactions", headers=t["headers"])).json()["items"]
+    mine = [i for i in items if i["tx_hash"] == ev["transaction_id"]]
+    assert mine and mine[0]["status"] == "FINALIZED", items
+    print(f"\nnile listener: {ev['transaction_id'][:16]}… block {block} -> {mine[0]['status']}")

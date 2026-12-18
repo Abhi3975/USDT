@@ -110,6 +110,7 @@ async def run_forever(pause: float = 3.0) -> None:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     parser = argparse.ArgumentParser(prog="app.workers.verification")
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()

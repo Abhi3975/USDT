@@ -49,6 +49,7 @@ class Endpoint:
     last_error: str | None = None
     last_latency_ms: int | None = None
     last_ok_at: float | None = None
+    log_range: int | None = None  # largest eth_getLogs block span this provider accepted
 
     @property
     def host(self) -> str:
@@ -139,6 +140,15 @@ class ProviderPool:
         if resp.status_code == 429:
             raise ProviderError("rate limited (HTTP 429)")
         if resp.status_code >= 400:
+            # Some providers return a JSON-RPC error object with a 4xx status (e.g. "range too
+            # large"). Hand that to the caller so it can react to the message itself.
+            if resp.status_code < 500:
+                try:
+                    body = resp.json()
+                except ValueError:
+                    body = None
+                if isinstance(body, dict) and isinstance(body.get("error"), dict):
+                    return body
             raise ProviderError(f"HTTP {resp.status_code}")
         try:
             return resp.json()

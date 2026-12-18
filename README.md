@@ -8,9 +8,10 @@ proof of payment.
 
 Stack: Python 3.12, FastAPI, SQLAlchemy 2 (async) + asyncpg, Alembic, PostgreSQL 16, Redis 7.
 
-> **Status: Phases 1–3 of 7 complete**: foundation, auth, wallet ownership, chain adapters,
-> real on-chain balances, the token registry workflow, and the transaction verification engine
-> (prepare / submit / verify, full status model, reorg handling). Chain listeners come next.
+> **Status: Phases 1–4 of 7 complete**: foundation, auth, wallet ownership, chain adapters,
+> real on-chain balances, the token registry workflow, the transaction verification engine,
+> and chain listeners with reorg rollback, replay and balance reconciliation. History, health
+> and admin status views come next.
 > See [docs/architecture.md](docs/architecture.md).
 > Not for real funds until the whole build and an independent security review are complete.
 
@@ -34,13 +35,17 @@ Create the first administrator:
 uv run python -m app.cli create-admin admin@example.com
 ```
 
-Run the verification worker (re-checks unsettled transactions until they settle):
+Background workers (each also takes `--once` for a single pass):
 
 ```bash
-uv run python -m app.workers.verification          # or --once for a single pass
+uv run python -m app.workers.listener              # chain listeners, all enabled networks
+uv run python -m app.workers.verification          # re-checks unsettled transactions
+uv run python -m app.workers.reconciliation        # balances vs indexed events
 ```
 
-Or run everything in containers: `docker compose --profile app up --build` (API + worker).
+Or run everything in containers: `docker compose --profile app up --build` (API + 3 workers).
+Any worker can run as several copies: listeners lock their network's cursor, verification
+claims rows with `SKIP LOCKED`, and reconciliation takes a PostgreSQL advisory lock.
 
 ## Tests
 
@@ -88,6 +93,9 @@ RUN_LIVE=1 uv run pytest tests/test_live_testnets.py -s
 | GET | `/api/v1/blockchain/health` | RPC reachability, head and final block per network |
 | GET | `/api/v1/admin/audit-logs`, `/admin/tokens`, `/admin/networks` | Admin only |
 | POST | `/api/v1/admin/tokens`, `/admin/tokens/{id}/verify\|enable\|disable` | Registry workflow (admin) |
+| GET | `/api/v1/admin/indexers` | Listener cursors (admin) |
+| POST | `/api/v1/admin/indexers/{network}/replay` | Re-scan a block range, optionally for one address (admin) |
+| GET / POST | `/api/v1/admin/reconciliation/findings[/{id}/resolve]` | Unexplained balance changes (admin) |
 | GET | `/api/v1/admin/blockchain-status` | Per-provider latency, lag, chain-id check (admin) |
 | GET | `/health/live`, `/health/ready` | Liveness / readiness |
 
@@ -95,7 +103,8 @@ Errors always look like `{"error": {"code": "...", "message": "...", "details": 
 
 ## Sending USDT (non-custodial flow)
 
-1. App calls `POST /transactions/prepare`. The backend checks the recipient, the amount's decimal
+1. App calls `POST /transactions/prepare` (send an `Idempotency-Key` header so retries are
+   safe). The backend checks the recipient, the amount's decimal
    places, the on-chain token balance and the network fee, and returns an **unsigned** contract
    call plus an `intent_id`.
 2. The user reviews and signs it **in their own wallet**, which broadcasts it.
@@ -106,6 +115,7 @@ Errors always look like `{"error": {"code": "...", "message": "...", "details": 
    `FAILED` / `DROPPED` / `REPLACED`. Every change is kept in the status history.
 
 A hash, screenshot or client callback is never proof of payment; only the chain is.
+Incoming transfers need no app call at all: the listeners find them for every proven address.
 
 ## Making a token live (registry workflow)
 

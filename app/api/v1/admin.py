@@ -1,16 +1,32 @@
 import uuid
 from datetime import datetime
+from typing import Annotated
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Query, status
 from sqlalchemy import func, select
 
 from app.api.deps import DB, Admin, Ctx, Paging
 from app.api.v1.registry import token_out
-from app.models import AuditLog
+from app.chains.addresses import InvalidAddressError, normalize_address
+from app.chains.rpc import ChainCallError, ChainUnavailableError
+from app.core.config import get_settings
+from app.core.errors import AppError, not_found
+from app.core.security import utcnow
+from app.models import (
+    AuditLog,
+    BlockchainNetwork,
+    IndexerBlock,
+    IndexerCursor,
+    ReconciliationFinding,
+    TokenRegistry,
+)
+from app.models.enums import ChainFamily
 from app.schemas.audit import AuditLogOut
 from app.schemas.chain import NetworkHealth, NetworkOut, TokenCreate, TokenOut, TokenVerify
 from app.schemas.common import Page
-from app.services import health_service, network_service, registry_service
+from app.schemas.indexer import FindingOut, IndexerOut, ReplayOut, ReplayRequest, ResolveFinding
+from app.services import audit, health_service, indexer_service, network_service, registry_service
+from app.services.balance_service import chain_error
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -76,3 +92,165 @@ async def disable_token(token_id: uuid.UUID, admin: Admin, db: DB, ctx: Ctx):
 async def blockchain_status(_: Admin, db: DB):
     """Every network, with per-provider latency, head and final blocks, chain-id check and lag."""
     return await health_service.all_health(db, detail=True)
+
+
+# -- indexers and reconciliation (Phase 4) --------------------------------------------------------
+
+
+@router.get("/indexers", response_model=list[IndexerOut])
+async def indexers(_: Admin, db: DB):
+    """Persisted listener cursors: where each network's listener resumes after a restart."""
+    stored = (
+        select(IndexerBlock.network_id, IndexerBlock.indexer_name, func.count().label("n"))
+        .group_by(IndexerBlock.network_id, IndexerBlock.indexer_name)
+        .subquery()
+    )
+    rows = await db.execute(
+        select(IndexerCursor, BlockchainNetwork.key, stored.c.n)
+        .join(BlockchainNetwork, BlockchainNetwork.id == IndexerCursor.network_id)
+        .outerjoin(
+            stored,
+            (stored.c.network_id == IndexerCursor.network_id)
+            & (stored.c.indexer_name == IndexerCursor.indexer_name),
+        )
+        .order_by(BlockchainNetwork.key)
+    )
+    return [
+        IndexerOut(
+            network=key,
+            indexer=c.indexer_name,
+            last_block_number=c.last_block_number,
+            last_block_hash=c.last_block_hash,
+            stored_block_hashes=n or 0,
+            updated_at=c.updated_at,
+        )
+        for c, key, n in rows
+    ]
+
+
+@router.post("/indexers/{network}/replay", response_model=ReplayOut)
+async def replay(network: str, data: ReplayRequest, admin: Admin, db: DB, ctx: Ctx):
+    """Re-scan a block range (idempotent; the listener cursor doesn't move). Use after an outage
+    or for a reconciliation finding. Ranges are capped like automatic replays."""
+    net = await network_service.get_network(db, network)
+    s = get_settings()
+    cap = (
+        s.reconcile_max_replay_blocks_evm
+        if net.family == ChainFamily.EVM
+        else s.reconcile_max_replay_blocks_tron
+    )
+    if data.to_block - data.from_block + 1 > cap:
+        raise AppError("range_too_large", f"At most {cap} blocks per replay on {network}", 422)
+    watched = None
+    if data.address:
+        try:
+            watched = {normalize_address(net.family, data.address)}
+        except InvalidAddressError as exc:
+            raise AppError("invalid_address", str(exc), 422) from None
+    audit.record(
+        db,
+        "indexer.replay_requested",
+        ctx,
+        actor_user_id=admin.id,
+        target_type="network",
+        target_id=net.id,
+        network=network,
+        from_block=data.from_block,
+        to_block=data.to_block,
+        address=data.address,
+    )
+    await db.commit()
+    try:
+        res = await indexer_service.replay(network, data.from_block, data.to_block, watched)
+    except (ChainUnavailableError, ChainCallError) as exc:
+        raise chain_error(network, exc) from None
+    return ReplayOut(
+        network=network,
+        from_block=data.from_block,
+        to_block=data.to_block,
+        transfers=res.transfers,
+        new_transactions=res.new_transactions,
+        verified=res.verified,
+        deferred=res.deferred,
+    )
+
+
+def _finding_out(f: ReconciliationFinding, key: str, token: TokenRegistry) -> FindingOut:
+    return FindingOut(
+        id=f.id,
+        network=key,
+        token_symbol=token.symbol,
+        token_contract=token.contract_address,
+        address=f.address,
+        from_block=f.from_block,
+        to_block=f.to_block,
+        chain_delta_raw=str(int(f.chain_delta_raw)),
+        indexed_delta_raw=str(int(f.indexed_delta_raw)),
+        kind=f.kind,
+        status=f.status,
+        details=f.details,
+        created_at=f.created_at,
+        resolved_at=f.resolved_at,
+        resolution_note=f.resolution_note,
+    )
+
+
+@router.get("/reconciliation/findings", response_model=Page[FindingOut])
+async def findings(
+    _: Admin,
+    db: DB,
+    paging: Paging,
+    status_filter: Annotated[str | None, Query(alias="status")] = "open",
+):
+    q = (
+        select(ReconciliationFinding, BlockchainNetwork.key, TokenRegistry)
+        .join(BlockchainNetwork, BlockchainNetwork.id == ReconciliationFinding.network_id)
+        .join(TokenRegistry, TokenRegistry.id == ReconciliationFinding.token_id)
+    )
+    if status_filter:
+        q = q.where(ReconciliationFinding.status == status_filter)
+    total = await db.scalar(select(func.count()).select_from(q.subquery())) or 0
+    rows = await db.execute(
+        q.order_by(ReconciliationFinding.created_at.desc())
+        .limit(paging.limit)
+        .offset(paging.offset)
+    )
+    items = [_finding_out(f, key, token) for f, key, token in rows]
+    return Page(items=items, total=total, limit=paging.limit, offset=paging.offset)
+
+
+@router.post("/reconciliation/findings/{finding_id}/resolve", response_model=FindingOut)
+async def resolve_finding(
+    finding_id: uuid.UUID, data: ResolveFinding, admin: Admin, db: DB, ctx: Ctx
+):
+    row = (
+        await db.execute(
+            select(ReconciliationFinding, BlockchainNetwork.key, TokenRegistry)
+            .join(BlockchainNetwork, BlockchainNetwork.id == ReconciliationFinding.network_id)
+            .join(TokenRegistry, TokenRegistry.id == ReconciliationFinding.token_id)
+            .where(ReconciliationFinding.id == finding_id)
+            .with_for_update(of=ReconciliationFinding)
+        )
+    ).first()
+    if row is None:
+        raise not_found("Finding")
+    f, key, token = row
+    if f.status != "open":
+        raise AppError("already_resolved", "This finding is already resolved", 409)
+    f.status, f.resolved_at, f.resolved_by, f.resolution_note = (
+        "resolved",
+        utcnow(),
+        admin.id,
+        data.note,
+    )
+    audit.record(
+        db,
+        "reconciliation.resolved",
+        ctx,
+        actor_user_id=admin.id,
+        target_type="reconciliation_finding",
+        target_id=f.id,
+        note=data.note,
+    )
+    await db.commit()
+    return _finding_out(f, key, token)
