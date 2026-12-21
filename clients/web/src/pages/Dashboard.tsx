@@ -43,8 +43,10 @@ async function load () {
 export function Dashboard ({ name, go }: { name: string; go: (page: string) => void }) {
   const { data, error, loading, reload } = useLoad(load)
   const [open, setOpen] = useState<string | null>(null)
-  const down = data?.health.filter(h => h.status === 'down') ?? []
-  const slow = data?.health.filter(h => h.indexer && ['lagging', 'stalled'].includes(h.indexer.status)) ?? []
+  // Only networks with a usable USDT token matter here (mainnet stays disabled until go-live).
+  const relevant = data?.health.filter(h => data.cards.some(c => c.network === h.network)) ?? []
+  const down = relevant.filter(h => h.status === 'down')
+  const slow = relevant.filter(h => h.indexer && ['lagging', 'stalled', 'not_running'].includes(h.indexer.status))
 
   return <>
     <div className="page-head">

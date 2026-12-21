@@ -21,6 +21,7 @@ Stack: Python 3.12, FastAPI, SQLAlchemy 2 (async) + asyncpg, Alembic, PostgreSQL
 >
 > **Web dashboard:** [clients/web](clients/web): sign in, connect MetaMask / TronLink, real
 > on-chain balances, history and wallet-signed transfers.
+> Try it by hand with real testnet wallets: [docs/try-it.md](docs/try-it.md).
 >
 > **Mobile developers:** start with [docs/mobile-integration.md](docs/mobile-integration.md)
 > and [clients/typescript](clients/typescript). OpenAPI: [docs/openapi.json](docs/openapi.json).
