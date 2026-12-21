@@ -8,11 +8,16 @@ proof of payment.
 
 Stack: Python 3.12, FastAPI, SQLAlchemy 2 (async) + asyncpg, Alembic, PostgreSQL 16, Redis 7.
 
-> **Status: Phases 1–6 of 7 complete**: foundation, auth, wallet ownership, chain adapters,
-> real on-chain balances, the token registry workflow, the transaction verification engine,
-> chain listeners with reorg rollback and reconciliation, history, health and monitoring, and
-> the mobile integration guide with a tested reference client. Testnet acceptance tests and
-> the runbook come next.
+> **Status: all 7 phases built.** Foundation, auth, wallet ownership, chain adapters, on-chain
+> balances, the token registry workflow, the verification engine, listeners with reorg rollback
+> and reconciliation, history, health and monitoring, the mobile integration guide with a tested
+> reference client, the live testnet acceptance suite, the runbook and the security review
+> brief. Mainnet stays off until the external security review (see the go-live checklist in
+> [docs/runbook.md](docs/runbook.md)).
+>
+> **Acceptance (spec §11):** [docs/acceptance-report.md](docs/acceptance-report.md) ·
+> **Operations:** [docs/runbook.md](docs/runbook.md) ·
+> **Security review:** [docs/security-review.md](docs/security-review.md)
 >
 > **Mobile developers:** start with [docs/mobile-integration.md](docs/mobile-integration.md)
 > and [clients/typescript](clients/typescript). OpenAPI: [docs/openapi.json](docs/openapi.json).

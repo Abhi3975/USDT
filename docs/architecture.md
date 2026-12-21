@@ -223,4 +223,4 @@ explorers before an admin records the verification and enables it.
 | 4 | Listeners, reconciliation, reorg rollback, idempotent processing | **done** |
 | 5 | Transaction history, blockchain health, admin status | **done** |
 | 6 | Mobile integration guide and samples (WDK, Trust Wallet Core, WalletConnect, TronLink) | **done** |
-| 7 | Acceptance tests on testnets, runbook | next |
+| 7 | Acceptance tests on testnets, runbook | **done** |
