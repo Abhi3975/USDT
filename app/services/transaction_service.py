@@ -19,6 +19,7 @@ from app.core.config import get_settings
 from app.core.errors import AppError, not_found
 from app.models import (
     BlockchainNetwork,
+    TokenRegistry,
     Transaction,
     TransactionEvent,
     TransactionStatusHistory,
@@ -492,8 +493,11 @@ async def to_out(
         verification_deferred=deferred,
     )
     if detail:
-        events = await db.scalars(
-            select(TransactionEvent)
+        # Each event is formatted with its own token's decimals: a failed transaction has no
+        # summary token, and one transaction may move more than one approved token.
+        rows = await db.execute(
+            select(TransactionEvent, TokenRegistry.decimals)
+            .join(TokenRegistry, TokenRegistry.id == TransactionEvent.token_id)
             .where(TransactionEvent.transaction_id == tx.id)
             .order_by(TransactionEvent.log_index)
         )
@@ -504,11 +508,11 @@ async def to_out(
                 from_address=e.from_address,
                 to_address=e.to_address,
                 amount_raw=str(int(e.amount_raw)),
-                amount=format_units(int(e.amount_raw), decimals or 0),
+                amount=format_units(int(e.amount_raw), event_decimals),
                 block_number=e.block_number,
                 removed=e.removed_at is not None,
             )
-            for e in events
+            for e, event_decimals in rows.all()
         ]
         hist = await db.scalars(
             select(TransactionStatusHistory)

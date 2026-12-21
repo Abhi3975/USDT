@@ -19,6 +19,9 @@ Stack: Python 3.12, FastAPI, SQLAlchemy 2 (async) + asyncpg, Alembic, PostgreSQL
 > **Operations:** [docs/runbook.md](docs/runbook.md) ·
 > **Security review:** [docs/security-review.md](docs/security-review.md)
 >
+> **Web dashboard:** [clients/web](clients/web): sign in, connect MetaMask / TronLink, real
+> on-chain balances, history and wallet-signed transfers.
+>
 > **Mobile developers:** start with [docs/mobile-integration.md](docs/mobile-integration.md)
 > and [clients/typescript](clients/typescript). OpenAPI: [docs/openapi.json](docs/openapi.json).
 > See [docs/architecture.md](docs/architecture.md).

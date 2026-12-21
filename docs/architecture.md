@@ -224,3 +224,4 @@ explorers before an admin records the verification and enables it.
 | 5 | Transaction history, blockchain health, admin status | **done** |
 | 6 | Mobile integration guide and samples (WDK, Trust Wallet Core, WalletConnect, TronLink) | **done** |
 | 7 | Acceptance tests on testnets, runbook | **done** |
+| + | Web dashboard (`clients/web`): real on-chain balances, history, wallet-signed sends | **done** |

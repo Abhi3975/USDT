@@ -144,6 +144,9 @@ async def test_transfer_not_involving_my_wallet_is_failed(client, db, chain):
     chain.txs[H1] = FakeTx(sender=a, transfers=[transfer(SEP_USDT, a, b_, 5_000_000)])
     b = (await submit(client, headers, wid)).json()
     assert b["status"] == "FAILED" and "submitting wallet" in b["failure_reason"]
+    # No summary token on a failed tx, but the on-chain event keeps its token's decimals.
+    assert b["amount"] is None
+    assert [(e["amount_raw"], e["amount"]) for e in b["events"]] == [("5000000", "5.00")]
 
 
 async def test_incoming_transfer_to_my_wallet(client, db, chain):
