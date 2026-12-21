@@ -432,3 +432,38 @@ async def test_request_id(client):
     assert r.headers["x-request-id"] == "mobile-abc-123456"
     r = await client.get("/health/live", headers={"X-Request-ID": "bad id\nwith newline"})
     assert r.headers["x-request-id"] != "bad id\nwith newline"
+
+
+async def test_summary_sums_repeated_transfers_to_wallet(client, db, chain):
+    """Two approved transfers from the same sender to the wallet in one tx: the summary is the
+    total, each event stays separate, and a transfer to someone else is not counted."""
+    headers, wid, me = await setup(client, db)
+    other, third = Account.create().address, Account.create().address
+    chain.add_transfer(990, H[5], SEP_USDT, other, me, 1_500_000, index=0)
+    chain.add_transfer(990, H[5], SEP_USDT, other, me, 2_250_000, index=1)
+    chain.add_transfer(990, H[5], SEP_USDT, other, third, 9_000_000, index=2)
+    await indexer_service.run_pass(SEP)
+    await indexer_service.run_pass(SEP)
+    items = (await history(client, headers))["items"]
+    tx = next(i for i in items if i["tx_hash"] == H[5])
+    assert tx["direction"] == "incoming"
+    assert tx["amount_raw"] == "3750000"
+    assert tx["amount"] == "3.75"
+    r = await client.get(f"{T}/{tx['id']}", headers=headers)
+    assert r.status_code == 200, r.text
+    assert [e["amount_raw"] for e in r.json()["events"]] == ["1500000", "2250000", "9000000"]
+
+
+async def test_submitted_multi_transfer_sums_wallet_transfers(client, db, chain):
+    headers, wid, me = await setup(client, db)
+    other = Account.create().address
+    chain.txs[H[6]] = FakeTx(
+        sender=other,
+        transfers=[
+            transfer(SEP_USDT, other, me, 100, index=0),
+            transfer(SEP_USDT, other, me, 23, index=1),
+        ],
+    )
+    r = await submit(client, headers, wid, h=H[6])
+    assert r.status_code in (200, 201), r.text
+    assert r.json()["amount_raw"] == "123"

@@ -919,8 +919,9 @@ async def test_ac12_amount_precision(client, db, net, probe, evidence):
         assert got == on_chain, (got, on_chain)
         for e in events:
             assert Decimal(e["amount"]) == Decimal(int(e["amount_raw"])).scaleb(-6)  # 6 decimals
-        # The summary amount is one of those exact on-chain values.
-        assert int(body["amount_raw"]) in [x[2] for x in on_chain]
+        # The summary is the total the chain logged between its two parties, not just the first.
+        pair = (body["from_address"].lower(), body["to_address"].lower())
+        assert int(body["amount_raw"]) == sum(x[2] for x in on_chain if (x[0], x[1]) == pair)
         assert Decimal(body["amount"]) == Decimal(int(body["amount_raw"])).scaleb(-6)
         checked.append(
             {

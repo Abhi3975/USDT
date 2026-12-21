@@ -228,6 +228,24 @@ def _select_primary(
     return (ours or approved)[0], ""
 
 
+def _summary_amount(tx: Transaction, primary: TransferLog, approved: list[TransferLog]) -> int:
+    """The summary amount: everything this token moved from the primary sender to its recipient.
+
+    One transaction can carry several approved transfers between the same two addresses (a batch
+    or a contract paying out in parts). Showing only the first would understate what arrived. A
+    prepared transfer is a single transfer() call, so its amount stays the exact matched value.
+    """
+    if tx.expected_amount_raw is not None:
+        return primary.amount
+    return sum(
+        t.amount
+        for t in approved
+        if t.contract == primary.contract
+        and t.from_address == primary.from_address
+        and t.to_address == primary.to_address
+    )
+
+
 def _drop_after(network: BlockchainNetwork) -> timedelta:
     s = get_settings()
     secs = (
@@ -362,7 +380,7 @@ async def verify(db: AsyncSession, tx: Transaction) -> Transaction:
     tx.token = tokens[primary.contract]
     tx.from_address = primary.from_address
     tx.to_address = primary.to_address
-    tx.amount_raw = primary.amount
+    tx.amount_raw = _summary_amount(tx, primary, approved)
     tx.failure_reason = None
     if obs.final:
         tx.finalized_at = now
